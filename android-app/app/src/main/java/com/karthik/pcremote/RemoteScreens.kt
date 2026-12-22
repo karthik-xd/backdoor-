@@ -65,7 +65,8 @@ fun PairScreen(
     status: ConnectionStatus,
     activeDeviceId: String?,
     onScanQr: () -> Unit,
-    initialQrPayload: String?
+    initialQrPayload: String?,
+    onReturnToSession: (() -> Unit)? = null
 ) {
     var relayUrl by rememberSaveable { mutableStateOf("ws://127.0.0.1:8080/ws") }
     var deviceId by rememberSaveable { mutableStateOf("") }
@@ -100,6 +101,12 @@ fun PairScreen(
             Text("Backdoor", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(4.dp))
             StatusBanner(status)
+            if (onReturnToSession != null) {
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = onReturnToSession, modifier = Modifier.fillMaxWidth()) {
+                    Text("Open Active Remote")
+                }
+            }
             if (status is ConnectionStatus.Connecting || status is ConnectionStatus.WaitingApproval) {
                 TextButton(onClick = { repo.disconnect() }) {
                     Text("Cancel")

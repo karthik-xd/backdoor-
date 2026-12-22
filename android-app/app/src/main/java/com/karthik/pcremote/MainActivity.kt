@@ -68,9 +68,10 @@ private fun PcRemoteApp(repo: RemoteRepository) {
     var scannedQr by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var isFullscreen by rememberSaveable { mutableStateOf(false) }
+    var showIntroScreen by rememberSaveable { mutableStateOf(false) }
 
     val view = LocalView.current
-    val immersiveActive = status is ConnectionStatus.Connected && selectedTab == 1 && isFullscreen
+    val immersiveActive = status is ConnectionStatus.Connected && !showIntroScreen && selectedTab == 1 && isFullscreen
     LaunchedEffect(immersiveActive) {
         val window = (view.context as? Activity)?.window ?: return@LaunchedEffect
         val controller = WindowCompat.getInsetsController(window, view)
@@ -82,9 +83,19 @@ private fun PcRemoteApp(repo: RemoteRepository) {
         }
     }
 
-    BackHandler(enabled = status is ConnectionStatus.Connected && selectedTab != 0) {
+    LaunchedEffect(status) {
+        if (status !is ConnectionStatus.Connected) {
+            showIntroScreen = false
+        }
+    }
+
+    BackHandler(enabled = status is ConnectionStatus.Connected && !showIntroScreen && selectedTab != 0) {
         isFullscreen = false
         selectedTab = 0
+    }
+
+    BackHandler(enabled = status is ConnectionStatus.Connected && !showIntroScreen && selectedTab == 0) {
+        showIntroScreen = true
     }
 
     val qrLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
@@ -95,11 +106,12 @@ private fun PcRemoteApp(repo: RemoteRepository) {
 
     LaunchedEffect(autoOpenEvent) {
         if (autoOpenEvent > 0L) {
+            showIntroScreen = false
             selectedTab = 1
         }
     }
 
-    if (status !is ConnectionStatus.Connected) {
+    if (status !is ConnectionStatus.Connected || showIntroScreen) {
         Surface {
             PairScreen(
                 repo = repo,
@@ -107,6 +119,9 @@ private fun PcRemoteApp(repo: RemoteRepository) {
                 status = status,
                 activeDeviceId = activeDeviceId,
                 initialQrPayload = scannedQr,
+                onReturnToSession = if (status is ConnectionStatus.Connected) {
+                    { showIntroScreen = false }
+                } else null,
                 onScanQr = {
                     qrLauncher.launch(
                         ScanOptions().apply {
