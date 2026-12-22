@@ -25,11 +25,33 @@ internal static class Program
         try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
         var configPath = AgentConfig.DefaultConfigPath();
         var config = AgentConfig.LoadOrCreate(configPath);
-        var cmd = args.Length > 0 ? args[0].ToLowerInvariant() : "run";
+        var cmd = args.Length > 0 ? args[0].ToLowerInvariant() : "gui";
 
-        if (cmd == "run")
+        if (cmd is "run" or "gui")
         {
             RedirectLogsToFile();
+            using var mutex = new Mutex(true, @"Local\PcRemoteAgentSingleton", out var isNew);
+            if (!isNew)
+            {
+                if (cmd == "gui")
+                {
+                    try
+                    {
+                        using var showEv = EventWaitHandle.OpenExisting(TrayGuiHost.ShowGuiEventName);
+                        showEv.Set();
+                    }
+                    catch { }
+                }
+                return 0;
+            }
+
+            TrayGuiHost.Run(
+                config,
+                configPath,
+                startWindowVisible: cmd == "gui",
+                isStartupEnabled: IsStartupEnabled,
+                setStartupEnabled: enabled => { if (enabled) EnableStartup(); else DisableStartup(); });
+            return 0;
         }
         else
         {
@@ -47,12 +69,6 @@ internal static class Program
         {
             case "run":
             {
-                Console.WriteLine($"PC Agent '{config.DeviceName}' ({config.DeviceId})");
-                Console.WriteLine($"Relay : {config.RelayUrl}");
-                Console.WriteLine($"Paired: {config.PairedPhones.Count} phone(s)");
-                Console.WriteLine("Press Ctrl+C to stop.");
-                var client = new RelayClient(config, configPath);
-                await client.RunAsync(cts.Token);
                 return 0;
             }
             case "pair":
@@ -183,7 +199,7 @@ internal static class Program
                 return 0;
             }
             default:
-                Console.WriteLine("Commands: run | pair | devices | revoke <phoneId> | set-relay <url> | enable-startup | disable-startup | startup-status | config");
+                Console.WriteLine("Commands: gui | run | pair | devices | revoke <phoneId> | set-relay <url> | enable-startup | disable-startup | startup-status | disconnect-all | config");
                 return 1;
         }
     }

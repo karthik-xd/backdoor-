@@ -24,6 +24,12 @@ public sealed class RelayClient
     private int _streamMaxFps;
     private int _streamQuality;
     private long _lastSendLatencyMs;
+    private string? _dynamicPairingPin;
+
+    public string StatusSummary { get; private set; } = "Disconnected";
+    public string? ActivePhoneName { get; private set; }
+    public Func<string, string, Task<bool>>? ApprovalHandler { get; set; }
+    public event Action? StateChanged;
 
     public RelayClient(AgentConfig config, string configPath)
     {
@@ -33,6 +39,48 @@ public sealed class RelayClient
         _streamMaxWidth = config.Stream.MaxWidth;
         _streamMaxFps = config.Stream.MaxFps;
         _streamQuality = config.Stream.Quality;
+    }
+
+    public (string Pin, byte[] QrPngBytes) StartDynamicPairing()
+    {
+        var pin = RandomNumberGenerator.GetInt32(100000, 999999).ToString();
+        _dynamicPairingPin = pin;
+        var payload = JsonSerializer.Serialize(new
+        {
+            relayUrl = _config.RelayUrl,
+            deviceId = _config.DeviceId,
+            deviceName = _config.DeviceName,
+            pin,
+            pcIdentityPub = _config.PcIdentityPublicSpki
+        });
+        using var gen = new QRCoder.QRCodeGenerator();
+        using var data = gen.CreateQrCode(payload, QRCoder.QRCodeGenerator.ECCLevel.M);
+        using var png = new QRCoder.PngByteQRCode(data);
+        return (pin, png.GetGraphic(8));
+    }
+
+    public void StopDynamicPairing() => _dynamicPairingPin = null;
+
+    public async Task DisconnectAllAsync()
+    {
+        await _camera.StopAsync();
+        if (_sessionKey is not null)
+        {
+            try
+            {
+                await SendControlAsync(new { t = "session.disconnect", reason = "Disconnected from PC" }, CancellationToken.None);
+            }
+            catch { }
+        }
+        _sessionKey = null;
+        ActivePhoneName = null;
+        SetStatus(_socket is { State: WebSocketState.Open } ? "Connected to Relay (waiting for phone)" : "Disconnected");
+    }
+
+    private void SetStatus(string status)
+    {
+        StatusSummary = status;
+        StateChanged?.Invoke();
     }
 
     public async Task RunAsync(CancellationToken ct)
@@ -51,11 +99,15 @@ public sealed class RelayClient
             }
             catch (Exception ex)
             {
+                ActivePhoneName = null;
+                SetStatus($"Reconnecting in {backoffSeconds}s ({ex.Message})");
                 Console.WriteLine($"[relay] Disconnected: {ex.Message}. Reconnecting in {backoffSeconds}s...");
                 await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), ct);
                 backoffSeconds = Math.Min(backoffSeconds * 2, 30);
             }
         }
+        ActivePhoneName = null;
+        SetStatus("Stopped");
     }
 
     public async Task<bool> PairOnceAsync(string pin, CancellationToken ct)
@@ -101,8 +153,10 @@ public sealed class RelayClient
         ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
 
         Console.WriteLine($"[relay] Connecting to {_config.RelayUrl} as {_config.DeviceId}...");
+        SetStatus($"Connecting to {_config.RelayUrl}...");
         await ws.ConnectAsync(new Uri(_config.RelayUrl), ct);
         _socket = ws;
+        SetStatus("Connected to Relay (waiting for phone)");
 
         var regJson = JsonSerializer.Serialize(new
         {
@@ -227,9 +281,10 @@ public sealed class RelayClient
 
         if (type == "pair.request")
         {
-            if (pairingPin is null)
+            var activePin = pairingPin ?? _dynamicPairingPin;
+            if (activePin is null)
             {
-                await SendHandshakeAsync(new { type = "pair.rejected", reason = "PC not in pairing mode. Run: PcAgent pair" }, ct);
+                await SendHandshakeAsync(new { type = "pair.rejected", reason = "PC not in pairing mode. Open Pair QR first." }, ct);
                 return;
             }
 
@@ -238,18 +293,29 @@ public sealed class RelayClient
             var phoneName = node["phoneName"]?.GetValue<string>() ?? "Android";
             var phonePub = node["phoneIdentityPub"]?.GetValue<string>() ?? "";
 
-            if (pin != pairingPin || string.IsNullOrWhiteSpace(phoneId) || string.IsNullOrWhiteSpace(phonePub))
+            if (pin != activePin || string.IsNullOrWhiteSpace(phoneId) || string.IsNullOrWhiteSpace(phonePub))
             {
                 await SendHandshakeAsync(new { type = "pair.rejected", reason = "Invalid PIN or key" }, ct);
                 return;
             }
 
-            Console.WriteLine();
-            Console.WriteLine($"Pairing request from '{phoneName}' (id: {phoneId})");
-            Console.Write("Approve this phone? [y/N]: ");
-            var answer = Console.ReadLine()?.Trim().ToLowerInvariant();
-            if (answer is "y" or "yes")
+            bool approved;
+            if (ApprovalHandler is not null)
             {
+                approved = await ApprovalHandler(phoneName, phoneId);
+            }
+            else
+            {
+                Console.WriteLine();
+                Console.WriteLine($"Pairing request from '{phoneName}' (id: {phoneId})");
+                Console.Write("Approve this phone? [y/N]: ");
+                var answer = Console.ReadLine()?.Trim().ToLowerInvariant();
+                approved = answer is "y" or "yes";
+            }
+
+            if (approved)
+            {
+                _dynamicPairingPin = null;
                 _config.PairedPhones.RemoveAll(p => p.PhoneId == phoneId);
                 _config.PairedPhones.Add(new PairedPhone
                 {
@@ -268,6 +334,7 @@ public sealed class RelayClient
                     pcIdentityPub = _config.PcIdentityPublicSpki
                 }, ct);
                 Console.WriteLine($"[pair] Approved '{phoneName}'.");
+                StateChanged?.Invoke();
                 pairingTcs?.TrySetResult(true);
             }
             else
@@ -325,6 +392,8 @@ public sealed class RelayClient
                 }, ct);
 
                 Console.WriteLine($"[auth] Encrypted session active with '{paired.Name}' ({phoneId}).");
+                ActivePhoneName = paired.Name;
+                SetStatus($"Connected: {paired.Name}");
                 await SendInitialStateAsync(ct);
             }
         }
@@ -699,16 +768,7 @@ public sealed class RelayClient
             {
                 ev.Reset();
                 Console.WriteLine("[disconnect-all] Disconnecting all active phone sessions...");
-                await _camera.StopAsync();
-                if (_sessionKey is not null)
-                {
-                    try
-                    {
-                        await SendControlAsync(new { t = "session.disconnect", reason = "Disconnected from PC" }, ct);
-                    }
-                    catch { }
-                }
-                _sessionKey = null;
+                await DisconnectAllAsync();
             }
         }
     }
