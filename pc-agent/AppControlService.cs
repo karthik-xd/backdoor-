@@ -65,6 +65,48 @@ public sealed class AppControlService
         return true;
     }
 
+    private static readonly HashSet<string> IgnoreRememberProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "PcAgent", "SearchHost", "SearchApp", "StartMenuExperienceHost",
+        "ShellExperienceHost", "TextInputHost", "LockApp", "ApplicationFrameHost",
+        "AWCCOverlay", "explorer"
+    };
+
+    public bool RememberOpenedApps(List<OpenWindowEntry> open, string configPath)
+    {
+        var added = false;
+        foreach (var win in open)
+        {
+            if (string.IsNullOrWhiteSpace(win.ExePath) || IgnoreRememberProcesses.Contains(win.ProcessName))
+                continue;
+
+            var exists = _config.Apps.Any(a =>
+                a.Executable.Equals(win.ExePath, StringComparison.OrdinalIgnoreCase) ||
+                a.ProcessName.Equals(win.ProcessName, StringComparison.OrdinalIgnoreCase));
+            if (exists) continue;
+
+            var id = $"app-{Guid.NewGuid().ToString("N")[..6]}";
+            var display = char.ToUpperInvariant(win.ProcessName[0]) + win.ProcessName[1..];
+            _config.Apps.Add(new AppEntry(id, display, win.ExePath, "", win.ProcessName, true));
+            _autoStreamProcesses.Add(win.ProcessName);
+            added = true;
+        }
+
+        if (added) _config.Save(configPath);
+        return added;
+    }
+
+    public bool UnpinApp(string appId, string configPath)
+    {
+        var removed = _config.Apps.RemoveAll(a => a.Id.Equals(appId, StringComparison.OrdinalIgnoreCase));
+        if (removed > 0)
+        {
+            _config.Save(configPath);
+            return true;
+        }
+        return false;
+    }
+
     public bool PinApp(string name, string exePath, string processName, string configPath)
     {
         if (string.IsNullOrWhiteSpace(exePath)) return false;
@@ -178,7 +220,22 @@ public sealed class AppControlService
     {
         var hwnd = new IntPtr(hwndVal);
         if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return false;
-        return PostMessage(hwnd, WmClose, IntPtr.Zero, IntPtr.Zero);
+
+        SendNotifyMessage(hwnd, WmSysCommand, new IntPtr(ScClose), IntPtr.Zero);
+        PostMessage(hwnd, WmClose, IntPtr.Zero, IntPtr.Zero);
+
+        try
+        {
+            GetWindowThreadProcessId(hwnd, out var pid);
+            if (pid != 0)
+            {
+                using var proc = Process.GetProcessById((int)pid);
+                proc.CloseMainWindow();
+            }
+        }
+        catch { }
+
+        return true;
     }
 
     private const int GwlExStyle = -20;
@@ -187,6 +244,8 @@ public sealed class AppControlService
     private const int SwShow = 5;
     private const int SwRestore = 9;
     private const uint WmClose = 0x0010;
+    private const uint WmSysCommand = 0x0112;
+    private const int ScClose = 0xF060;
 
     private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
@@ -216,6 +275,9 @@ public sealed class AppControlService
 
     [DllImport("user32.dll")]
     private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool SendNotifyMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);

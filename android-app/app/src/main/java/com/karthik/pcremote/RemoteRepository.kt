@@ -860,6 +860,13 @@ class RemoteRepository private constructor(private val context: Context) {
         })
     }
 
+    fun unpinApp(appId: String) {
+        sendControl(JSONObject().apply {
+            put("t", "app.unpin")
+            put("id", appId)
+        })
+    }
+
     fun updateStreamConfig(maxWidth: Int, maxFps: Int, quality: Int, enabled: Boolean = true) {
         _screen.value = _screen.value.copy(maxWidth = maxWidth, fps = maxFps, quality = quality)
         sendControl(JSONObject().apply {

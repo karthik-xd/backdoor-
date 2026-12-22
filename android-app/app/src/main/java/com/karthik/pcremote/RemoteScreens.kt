@@ -670,8 +670,8 @@ fun FullscreenTouchScreen(
                 if (isFullscreen) {
                     Row(
                         modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(10.dp),
+                            .align(Alignment.TopCenter)
+                            .padding(top = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         FilledTonalIconButton(onClick = { scrollMode = !scrollMode }) {
@@ -822,17 +822,28 @@ fun AppsMacrosScreen(
         }
 
         item {
-            Text("Saved Apps", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text("Saved Apps (${apps.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(6.dp))
             LazyVerticalGrid(
                 columns = GridCells.Fixed(2),
-                modifier = Modifier.heightIn(max = 320.dp),
+                modifier = Modifier.heightIn(max = 360.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(apps, key = { it.id }) { app ->
-                    ElevatedButton(onClick = { repo.launchApp(app) }) {
-                        Text(app.name, maxLines = 1)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        ElevatedButton(
+                            onClick = { repo.launchApp(app) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(app.name, maxLines = 1)
+                        }
+                        IconButton(onClick = { repo.unpinApp(app.id) }, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Default.Close, contentDescription = "Remove", modifier = Modifier.size(16.dp))
+                        }
                     }
                 }
             }

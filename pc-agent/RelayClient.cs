@@ -477,6 +477,15 @@ public sealed class RelayClient
                 }
                 break;
             }
+            case "app.unpin" when _config.Permissions.AppLauncher:
+            {
+                var id = node!["id"]?.GetValue<string>() ?? "";
+                if (_apps.UnpinApp(id, _configPath))
+                {
+                    await SendInitialStateAsync(ct);
+                }
+                break;
+            }
             case "screen.config":
             {
                 _streamEnabled = node!["enabled"]?.GetValue<bool>() ?? _streamEnabled;
@@ -698,6 +707,15 @@ public sealed class RelayClient
     private async Task SendRunningAppsAsync(CancellationToken ct)
     {
         var open = _apps.GetOpenWindows();
+        if (_apps.RememberOpenedApps(open, _configPath))
+        {
+            await SendControlAsync(new
+            {
+                t = "app.catalog",
+                apps = _config.Apps.Select(a => new { id = a.Id, name = a.Name, autoStream = a.AutoStream }),
+                macros = _config.Macros.Select(m => new { id = m.Id, name = m.Name })
+            }, ct);
+        }
         await SendControlAsync(new
         {
             t = "app.running",
@@ -736,6 +754,15 @@ public sealed class RelayClient
                 if (!string.Equals(runKey, lastRunningKey, StringComparison.Ordinal))
                 {
                     lastRunningKey = runKey;
+                    if (_apps.RememberOpenedApps(open, _configPath))
+                    {
+                        await SendControlAsync(new
+                        {
+                            t = "app.catalog",
+                            apps = _config.Apps.Select(a => new { id = a.Id, name = a.Name, autoStream = a.AutoStream }),
+                            macros = _config.Macros.Select(m => new { id = m.Id, name = m.Name })
+                        }, ct);
+                    }
                     await SendControlAsync(new
                     {
                         t = "app.running",

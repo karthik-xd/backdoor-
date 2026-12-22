@@ -81,48 +81,40 @@ public sealed class WindowCaptureService
         {
             g.Clear(Color.Black);
 
-            // 1. Capture active window (app/popup/game)
-            using var winBmp = new Bitmap(info.Rect.Width, info.Rect.Height, PixelFormat.Format24bppRgb);
+            var hdc = g.GetHdc();
+            var screenDc = GetDC(IntPtr.Zero);
             var winCaptured = false;
-            using (var wg = Graphics.FromImage(winBmp))
+            try
             {
-                var hdc = wg.GetHdc();
-                try
-                {
-                    if (!info.IsFullscreen)
-                    {
-                        winCaptured = PrintWindow(info.Hwnd, hdc, PwRenderFullContent);
-                    }
+                // 1. Fast BitBlt of active window region (3ms, includes Chromium/DirectX/games, zero wallpaper around small windows)
+                winCaptured = BitBlt(
+                    hdc,
+                    info.Rect.Left - canvasRect.Left,
+                    info.Rect.Top - canvasRect.Top,
+                    info.Rect.Width,
+                    info.Rect.Height,
+                    screenDc,
+                    info.Rect.Left,
+                    info.Rect.Top,
+                    0x00CC0020 /* SRCCOPY */);
 
-                    if (!winCaptured || IsMostlyBlack(winBmp))
-                    {
-                        var screenDc = GetDC(IntPtr.Zero);
-                        try
-                        {
-                            winCaptured = BitBlt(hdc, 0, 0, info.Rect.Width, info.Rect.Height, screenDc, info.Rect.Left, info.Rect.Top, 0x00CC0020 /* SRCCOPY */);
-                        }
-                        finally
-                        {
-                            ReleaseDC(IntPtr.Zero, screenDc);
-                        }
-                    }
-                }
-                finally
+                if (!info.IsFullscreen)
                 {
-                    wg.ReleaseHdc(hdc);
+                    // 2. Always draw Taskbar
+                    DrawWindowRegion(hdc, screenDc, FindWindow("Shell_TrayWnd", null), canvasRect);
+
+                    // 3. Draw any visible context/popup menus or taskbar previews on top
+                    DrawPopupMenus(hdc, screenDc, canvasRect);
                 }
+            }
+            finally
+            {
+                ReleaseDC(IntPtr.Zero, screenDc);
+                g.ReleaseHdc(hdc);
             }
 
             if (!winCaptured)
                 return CaptureOutput.Idle("capture_failed");
-
-            g.DrawImageUnscaled(winBmp, info.Rect.Left - canvasRect.Left, info.Rect.Top - canvasRect.Top);
-
-            // 2. Always composite the Windows Taskbar on top when not fullscreen so user can switch/open apps
-            if (!info.IsFullscreen)
-            {
-                DrawTaskbar(g, canvasRect);
-            }
         }
 
         var (outW, outH) = ComputeScaledSize(raw.Width, raw.Height, maxWidth);
@@ -256,34 +248,46 @@ public sealed class WindowCaptureService
         return Rectangle.FromLTRB(mi.rcMonitor.Left, mi.rcMonitor.Top, mi.rcMonitor.Right, mi.rcMonitor.Bottom);
     }
 
-    private static void DrawTaskbar(Graphics g, Rectangle canvasRect)
+    private static readonly HashSet<string> PopupClasses = new(StringComparer.OrdinalIgnoreCase)
     {
-        var tbHwnd = FindWindow("Shell_TrayWnd", null);
-        if (tbHwnd == IntPtr.Zero || !IsWindowVisible(tbHwnd)) return;
+        "#32768",
+        "TaskListThumbnailWnd",
+        "Xaml_WindowedPopupClass",
+        "Shell_InputSwitchTopLevelWindow",
+        "Windows.UI.Core.CoreWindow",
+        "DropDown"
+    };
 
-        var tbRect = GetAccurateRect(tbHwnd);
-        if (tbRect.Width <= 0 || tbRect.Height <= 0 || !tbRect.IntersectsWith(canvasRect)) return;
+    private static void DrawWindowRegion(IntPtr dstHdc, IntPtr screenDc, IntPtr hwnd, Rectangle canvasRect)
+    {
+        if (hwnd == IntPtr.Zero || !IsWindowVisible(hwnd)) return;
+        var rect = GetAccurateRect(hwnd);
+        if (rect.Width <= 0 || rect.Height <= 0 || !rect.IntersectsWith(canvasRect)) return;
 
-        var hdc = g.GetHdc();
-        var screenDc = GetDC(IntPtr.Zero);
-        try
+        BitBlt(
+            dstHdc,
+            rect.Left - canvasRect.Left,
+            rect.Top - canvasRect.Top,
+            rect.Width,
+            rect.Height,
+            screenDc,
+            rect.Left,
+            rect.Top,
+            0x00CC0020 /* SRCCOPY */);
+    }
+
+    private static void DrawPopupMenus(IntPtr dstHdc, IntPtr screenDc, Rectangle canvasRect)
+    {
+        EnumWindows((hwnd, _) =>
         {
-            BitBlt(
-                hdc,
-                tbRect.Left - canvasRect.Left,
-                tbRect.Top - canvasRect.Top,
-                tbRect.Width,
-                tbRect.Height,
-                screenDc,
-                tbRect.Left,
-                tbRect.Top,
-                0x00CC0020 /* SRCCOPY */);
-        }
-        finally
-        {
-            ReleaseDC(IntPtr.Zero, screenDc);
-            g.ReleaseHdc(hdc);
-        }
+            if (!IsWindowVisible(hwnd)) return true;
+            var cls = GetWindowClass(hwnd);
+            if (PopupClasses.Contains(cls))
+            {
+                DrawWindowRegion(dstHdc, screenDc, hwnd, canvasRect);
+            }
+            return true;
+        }, IntPtr.Zero);
     }
 
     private static string GetWindowClass(IntPtr hwnd)
@@ -335,6 +339,11 @@ public sealed class WindowCaptureService
 
     [DllImport("gdi32.dll")]
     private static extern bool BitBlt(IntPtr hdc, int x, int y, int cx, int cy, IntPtr hdcSrc, int x1, int y1, uint rop);
+
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr FindWindow(string? lpClassName, string? lpWindowName);
