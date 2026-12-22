@@ -196,7 +196,7 @@ internal sealed class ControlWindow : Window
         startUsbBtn.Margin = new Thickness(8, 0, 0, 0);
         var renderBtn = MakeButton("Deploy Relay (Render)", (_, _) =>
         {
-            try { Process.Start(new ProcessStartInfo("https://dashboard.render.com") { UseShellExecute = true }); } catch { }
+            try { Process.Start(new ProcessStartInfo("https://render.com/deploy?repo=https://github.com/karthik-xd/backdoor-") { UseShellExecute = true }); } catch { }
         });
         renderBtn.Margin = new Thickness(8, 0, 0, 0);
         modeRow.Children.Add(usbBtn);
