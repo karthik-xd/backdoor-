@@ -68,6 +68,7 @@ fun PairScreen(
     activeDeviceId: String?,
     onScanQr: () -> Unit,
     initialQrPayload: String?,
+    onQrConsumed: () -> Unit = {},
     onReturnToSession: (() -> Unit)? = null
 ) {
     var relayUrl by rememberSaveable { mutableStateOf("ws://127.0.0.1:8080/ws") }
@@ -79,6 +80,7 @@ fun PairScreen(
 
     LaunchedEffect(initialQrPayload) {
         if (!initialQrPayload.isNullOrBlank()) {
+            onQrConsumed()
             try {
                 val obj = JSONObject(initialQrPayload)
                 relayUrl = obj.optString("relayUrl", relayUrl)

@@ -61,30 +61,10 @@ public static class TrayGuiHost
                 });
             }
 
-            client.ApprovalHandler = (phoneName, phoneId) =>
+            client.ApprovalHandler = (_, _) =>
             {
-                var tcs = new TaskCompletionSource<bool>();
-                app.Dispatcher.Invoke(() =>
-                {
-                    var res = (window is not null && window.IsVisible)
-                        ? System.Windows.MessageBox.Show(
-                            window,
-                            $"Allow '{phoneName}' ({phoneId}) to control this PC?",
-                            "Backdoor — Pair Request",
-                            MessageBoxButton.YesNo,
-                            MessageBoxImage.Question)
-                        : System.Windows.MessageBox.Show(
-                            $"Allow '{phoneName}' ({phoneId}) to control this PC?",
-                            "Backdoor — Pair Request",
-                            MessageBoxButton.YesNo,
-                            MessageBoxImage.Question);
-                    if (res == MessageBoxResult.Yes)
-                    {
-                        window?.HideQrAfterPair();
-                    }
-                    tcs.SetResult(res == MessageBoxResult.Yes);
-                });
-                return tcs.Task;
+                app.Dispatcher.Invoke(() => window?.HideQrAfterPair());
+                return Task.FromResult(true);
             };
 
             using var trayIcon = new System.Windows.Forms.NotifyIcon

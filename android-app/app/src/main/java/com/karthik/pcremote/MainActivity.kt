@@ -119,13 +119,14 @@ private fun PcRemoteApp(repo: RemoteRepository) {
                 status = status,
                 activeDeviceId = activeDeviceId,
                 initialQrPayload = scannedQr,
+                onQrConsumed = { scannedQr = null },
                 onReturnToSession = if (status is ConnectionStatus.Connected) {
                     { showIntroScreen = false }
                 } else null,
                 onScanQr = {
                     qrLauncher.launch(
                         ScanOptions().apply {
-                            setPrompt("Scan QR code in PC terminal")
+                            setPrompt("Scan QR code on PC")
                             setBeepEnabled(false)
                             setOrientationLocked(false)
                         }
