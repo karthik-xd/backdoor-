@@ -66,11 +66,22 @@ public static class TrayGuiHost
                 var tcs = new TaskCompletionSource<bool>();
                 app.Dispatcher.Invoke(() =>
                 {
-                    var res = System.Windows.MessageBox.Show(
-                        $"Allow '{phoneName}' ({phoneId}) to control this PC?",
-                        "Backdoor — Pair Request",
-                        MessageBoxButton.YesNo,
-                        MessageBoxImage.Question);
+                    var res = (window is not null && window.IsVisible)
+                        ? System.Windows.MessageBox.Show(
+                            window,
+                            $"Allow '{phoneName}' ({phoneId}) to control this PC?",
+                            "Backdoor — Pair Request",
+                            MessageBoxButton.YesNo,
+                            MessageBoxImage.Question)
+                        : System.Windows.MessageBox.Show(
+                            $"Allow '{phoneName}' ({phoneId}) to control this PC?",
+                            "Backdoor — Pair Request",
+                            MessageBoxButton.YesNo,
+                            MessageBoxImage.Question);
+                    if (res == MessageBoxResult.Yes)
+                    {
+                        window?.HideQrAfterPair();
+                    }
                     tcs.SetResult(res == MessageBoxResult.Yes);
                 });
                 return tcs.Task;
@@ -144,11 +155,6 @@ internal sealed class ControlWindow : Window
     private readonly StackPanel _qrPanel;
     private readonly StackPanel _phonesList;
     private readonly System.Windows.Controls.CheckBox _startupCheck;
-    private readonly System.Windows.Controls.CheckBox _inputCheck;
-    private readonly System.Windows.Controls.CheckBox _screenCheck;
-    private readonly System.Windows.Controls.CheckBox _filesCheck;
-    private readonly System.Windows.Controls.CheckBox _camCheck;
-    private readonly System.Windows.Controls.CheckBox _termCheck;
     private bool _exiting;
 
     public ControlWindow(
@@ -169,8 +175,8 @@ internal sealed class ControlWindow : Window
         _onExitApp = onExitApp;
 
         Title = $"Backdoor PC — {config.DeviceName}";
-        Width = 440;
-        Height = 620;
+        Width = 460;
+        Height = 640;
         ResizeMode = ResizeMode.CanMinimize;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(18, 20, 26));
@@ -192,23 +198,30 @@ internal sealed class ControlWindow : Window
         _statusText = new TextBlock
         {
             Text = client.StatusSummary,
+            TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 4, 0, 12),
             Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(100, 181, 246))
         };
         root.Children.Add(_statusText);
 
         // Relay Mode
-        root.Children.Add(MakeSectionTitle("Relay Connection"));
-        var modeRow = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 6) };
-        var usbBtn = MakeButton("Local USB (localhost:8080)", (_, _) =>
+        root.Children.Add(MakeSectionTitle("Relay Mode (USB or Internet wss://)"));
+        var modeRow = new WrapPanel { Margin = new Thickness(0, 4, 0, 6) };
+        var usbBtn = MakeButton("Use Local USB", (_, _) =>
         {
             _relayBox!.Text = "ws://localhost:8080/ws";
             ApplyRelay();
         });
         var startUsbBtn = MakeButton("Start USB Relay", (_, _) => LaunchLocalUsbRelay());
         startUsbBtn.Margin = new Thickness(8, 0, 0, 0);
+        var renderBtn = MakeButton("Deploy Relay (Render)", (_, _) =>
+        {
+            try { Process.Start(new ProcessStartInfo("https://dashboard.render.com") { UseShellExecute = true }); } catch { }
+        });
+        renderBtn.Margin = new Thickness(8, 0, 0, 0);
         modeRow.Children.Add(usbBtn);
         modeRow.Children.Add(startUsbBtn);
+        modeRow.Children.Add(renderBtn);
         root.Children.Add(modeRow);
 
         var relayRow = new Grid { Margin = new Thickness(0, 0, 0, 12) };
@@ -217,12 +230,13 @@ internal sealed class ControlWindow : Window
         _relayBox = new System.Windows.Controls.TextBox
         {
             Text = config.RelayUrl,
-            Padding = new Thickness(6),
+            Padding = new Thickness(8, 6, 8, 6),
             Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(30, 34, 43)),
             Foreground = System.Windows.Media.Brushes.White,
+            CaretBrush = System.Windows.Media.Brushes.White,
             BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromRgb(65, 72, 88))
         };
-        var applyBtn = MakeButton("Save & Connect", (_, _) => ApplyRelay());
+        var applyBtn = MakeButton("Save & Connect", (_, _) => ApplyRelay(), accent: true);
         applyBtn.Margin = new Thickness(8, 0, 0, 0);
         Grid.SetColumn(_relayBox, 0);
         Grid.SetColumn(applyBtn, 1);
@@ -233,12 +247,8 @@ internal sealed class ControlWindow : Window
         // Pair QR
         root.Children.Add(MakeSectionTitle("Pair Phone"));
         var pairRow = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 8) };
-        var genQrBtn = MakeButton("Show Pair QR & PIN", (_, _) => ShowPairQr());
-        var hideQrBtn = MakeButton("Hide QR", (_, _) =>
-        {
-            _client.StopDynamicPairing();
-            _qrPanel!.Visibility = Visibility.Collapsed;
-        });
+        var genQrBtn = MakeButton("Show Pair QR & PIN", (_, _) => ShowPairQr(), accent: true);
+        var hideQrBtn = MakeButton("Hide QR", (_, _) => HideQrAfterPair());
         hideQrBtn.Margin = new Thickness(8, 0, 0, 0);
         pairRow.Children.Add(genQrBtn);
         pairRow.Children.Add(hideQrBtn);
@@ -257,6 +267,7 @@ internal sealed class ControlWindow : Window
         _pinText = new TextBlock
         {
             Margin = new Thickness(0, 6, 0, 0),
+            TextWrapping = TextWrapping.Wrap,
             FontWeight = FontWeights.SemiBold,
             Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(129, 212, 250))
         };
@@ -270,33 +281,29 @@ internal sealed class ControlWindow : Window
         root.Children.Add(_phonesList);
 
         var discRow = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 14) };
-        var discAllBtn = MakeButton("Disconnect All Active", (_, _) => _ = Task.Run(() => _client.DisconnectAllAsync()));
-        discAllBtn.Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(140, 45, 45));
+        var discAllBtn = MakeButton("Disconnect All Active", (_, _) => _ = Task.Run(() => _client.DisconnectAllAsync()), danger: true);
         discRow.Children.Add(discAllBtn);
         root.Children.Add(discRow);
 
         // Permissions & Startup
         root.Children.Add(MakeSectionTitle("Startup & Permissions"));
         _startupCheck = MakeCheck("Auto-start on Windows login", _isStartupEnabled(), v => _setStartupEnabled(v));
-        _inputCheck = MakeCheck("Allow Mouse / Keyboard", config.Permissions.Input, v => { config.Permissions.Input = v; config.Save(configPath); });
-        _screenCheck = MakeCheck("Allow Fullscreen View", config.Permissions.ScreenView, v => { config.Permissions.ScreenView = v; config.Save(configPath); });
-        _filesCheck = MakeCheck("Allow File Explorer", config.Permissions.FileExplorer, v => { config.Permissions.FileExplorer = v; config.Save(configPath); });
-        _camCheck = MakeCheck("Allow PC Camera", config.Permissions.Camera, v => { config.Permissions.Camera = v; config.Save(configPath); });
-        _termCheck = MakeCheck("Allow PC Terminal", config.Permissions.Terminal, v => { config.Permissions.Terminal = v; config.Save(configPath); });
-
         root.Children.Add(_startupCheck);
-        root.Children.Add(_inputCheck);
-        root.Children.Add(_screenCheck);
-        root.Children.Add(_filesCheck);
-        root.Children.Add(_camCheck);
-        root.Children.Add(_termCheck);
+        root.Children.Add(MakeCheck("Allow Mouse / Keyboard", config.Permissions.Input, v => { config.Permissions.Input = v; config.Save(configPath); }));
+        root.Children.Add(MakeCheck("Allow Fullscreen View", config.Permissions.ScreenView, v => { config.Permissions.ScreenView = v; config.Save(configPath); }));
+        root.Children.Add(MakeCheck("Allow File Explorer", config.Permissions.FileExplorer, v => { config.Permissions.FileExplorer = v; config.Save(configPath); }));
+        root.Children.Add(MakeCheck("Allow PC Camera", config.Permissions.Camera, v => { config.Permissions.Camera = v; config.Save(configPath); }));
+        root.Children.Add(MakeCheck("Allow PC Terminal", config.Permissions.Terminal, v => { config.Permissions.Terminal = v; config.Save(configPath); }));
 
         // Footer
         var footer = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 14, 0, 0) };
         var hideBtn = MakeButton("Minimize to Tray", (_, _) => Hide());
-        var quitBtn = MakeButton("Quit Agent", (_, _) => { _exiting = true; _onExitApp(); });
+        var logBtn = MakeButton("Open Log", (_, _) => OpenAgentLog());
+        logBtn.Margin = new Thickness(8, 0, 0, 0);
+        var quitBtn = MakeButton("Quit Agent", (_, _) => { _exiting = true; _onExitApp(); }, danger: true);
         quitBtn.Margin = new Thickness(8, 0, 0, 0);
         footer.Children.Add(hideBtn);
+        footer.Children.Add(logBtn);
         footer.Children.Add(quitBtn);
         root.Children.Add(footer);
 
@@ -311,9 +318,18 @@ internal sealed class ControlWindow : Window
         };
     }
 
+    public void HideQrAfterPair()
+    {
+        _client.StopDynamicPairing();
+        _qrPanel.Visibility = Visibility.Collapsed;
+    }
+
     public void RefreshUi()
     {
         _statusText.Text = _client.StatusSummary;
+        _statusText.Foreground = _client.ActivePhoneName is not null
+            ? new SolidColorBrush(System.Windows.Media.Color.FromRgb(102, 187, 106))
+            : new SolidColorBrush(System.Windows.Media.Color.FromRgb(100, 181, 246));
         _startupCheck.IsChecked = _isStartupEnabled();
         _phonesList.Children.Clear();
         if (_config.PairedPhones.Count == 0)
@@ -353,18 +369,40 @@ internal sealed class ControlWindow : Window
         }
     }
 
+    private static string NormalizeRelayUrl(string raw)
+    {
+        var url = raw.Trim().TrimEnd('/');
+        if (url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            url = "wss://" + url["https://".Length..];
+        else if (url.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            url = "ws://" + url["http://".Length..];
+        else if (!url.StartsWith("ws://", StringComparison.OrdinalIgnoreCase) &&
+                 !url.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
+            url = "wss://" + url;
+
+        if (!url.EndsWith("/ws", StringComparison.OrdinalIgnoreCase))
+            url += "/ws";
+        return url;
+    }
+
     private void ApplyRelay()
     {
-        var url = _relayBox.Text.Trim();
-        if (string.IsNullOrWhiteSpace(url)) return;
-        _config.RelayUrl = url;
-        _config.Save(_configPath);
-        _onRestartAgent();
+        var raw = _relayBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(raw)) return;
+        var normalized = NormalizeRelayUrl(raw);
+        _relayBox.Text = normalized;
+        if (!string.Equals(_config.RelayUrl, normalized, StringComparison.Ordinal))
+        {
+            _config.RelayUrl = normalized;
+            _config.Save(_configPath);
+            _onRestartAgent();
+        }
         RefreshUi();
     }
 
     private void ShowPairQr()
     {
+        ApplyRelay();
         var (pin, pngBytes) = _client.StartDynamicPairing();
         using var ms = new MemoryStream(pngBytes);
         var bmp = new BitmapImage();
@@ -375,7 +413,7 @@ internal sealed class ControlWindow : Window
         bmp.Freeze();
 
         _qrImage.Source = bmp;
-        _pinText.Text = $"Device: {_config.DeviceId}   |   PIN: {pin}";
+        _pinText.Text = $"Relay: {_config.RelayUrl}\nDevice: {_config.DeviceId}   |   PIN: {pin}";
         _qrPanel.Visibility = Visibility.Visible;
     }
 
@@ -401,6 +439,19 @@ internal sealed class ControlWindow : Window
         }
     }
 
+    private static void OpenAgentLog()
+    {
+        try
+        {
+            var logPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "PcRemoteControl", "agent.log");
+            if (File.Exists(logPath))
+                Process.Start(new ProcessStartInfo("notepad.exe", $"\"{logPath}\""));
+        }
+        catch { }
+    }
+
     private static TextBlock MakeSectionTitle(string text) => new()
     {
         Text = text,
@@ -410,15 +461,40 @@ internal sealed class ControlWindow : Window
         Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(180, 190, 210))
     };
 
-    private static System.Windows.Controls.Button MakeButton(string text, RoutedEventHandler onClick)
+    private static System.Windows.Controls.Button MakeButton(string text, RoutedEventHandler onClick, bool accent = false, bool danger = false)
     {
+        var normalBg = danger
+            ? System.Windows.Media.Color.FromRgb(165, 48, 48)
+            : accent
+                ? System.Windows.Media.Color.FromRgb(37, 99, 235)
+                : System.Windows.Media.Color.FromRgb(48, 56, 72);
+        var hoverBg = danger
+            ? System.Windows.Media.Color.FromRgb(195, 62, 62)
+            : accent
+                ? System.Windows.Media.Color.FromRgb(59, 130, 246)
+                : System.Windows.Media.Color.FromRgb(68, 79, 100);
+
+        var template = new ControlTemplate(typeof(System.Windows.Controls.Button));
+        var borderFactory = new FrameworkElementFactory(typeof(Border), "bd");
+        borderFactory.SetValue(Border.BackgroundProperty, new SolidColorBrush(normalBg));
+        borderFactory.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
+        borderFactory.SetValue(Border.PaddingProperty, new Thickness(10, 6, 10, 6));
+        var cpFactory = new FrameworkElementFactory(typeof(ContentPresenter));
+        cpFactory.SetValue(ContentPresenter.HorizontalAlignmentProperty, System.Windows.HorizontalAlignment.Center);
+        cpFactory.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+        borderFactory.AppendChild(cpFactory);
+        template.VisualTree = borderFactory;
+
+        var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+        hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, new SolidColorBrush(hoverBg), "bd"));
+        template.Triggers.Add(hoverTrigger);
+
         var btn = new System.Windows.Controls.Button
         {
             Content = text,
-            Padding = new Thickness(10, 5, 10, 5),
-            Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(48, 56, 72)),
             Foreground = System.Windows.Media.Brushes.White,
-            BorderThickness = new Thickness(0)
+            Cursor = System.Windows.Input.Cursors.Hand,
+            Template = template
         };
         btn.Click += onClick;
         return btn;

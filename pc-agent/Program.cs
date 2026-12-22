@@ -157,7 +157,17 @@ internal static class Program
                     Console.WriteLine("Usage: PcAgent set-relay <ws://...|wss://...>");
                     return 1;
                 }
-                config.RelayUrl = args[1];
+                var url = args[1].Trim().TrimEnd('/');
+                if (url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                    url = "wss://" + url["https://".Length..];
+                else if (url.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                    url = "ws://" + url["http://".Length..];
+                else if (!url.StartsWith("ws://", StringComparison.OrdinalIgnoreCase) &&
+                         !url.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
+                    url = "wss://" + url;
+                if (!url.EndsWith("/ws", StringComparison.OrdinalIgnoreCase))
+                    url += "/ws";
+                config.RelayUrl = url;
                 config.Save(configPath);
                 Console.WriteLine($"Relay URL updated to: {config.RelayUrl}");
                 return 0;
