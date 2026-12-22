@@ -8,6 +8,15 @@ public sealed class TerminalService
     public string WorkingDirectory { get; private set; } =
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
+    public bool SetWorkingDirectory(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        var full = Path.GetFullPath(path);
+        if (!Directory.Exists(full)) return false;
+        WorkingDirectory = full;
+        return true;
+    }
+
     public async Task<TerminalResult> ExecuteAsync(string shell, string command, CancellationToken ct)
     {
         var trimmed = command.Trim();

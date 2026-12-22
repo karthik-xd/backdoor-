@@ -340,6 +340,7 @@ public sealed class RelayClient
             apps = _config.Apps.Select(a => new { id = a.Id, name = a.Name, autoStream = a.AutoStream }),
             macros = _config.Macros.Select(m => new { id = m.Id, name = m.Name })
         }, ct);
+        await SendControlAsync(new { t = "term.state", cwd = _terminal.WorkingDirectory }, ct);
     }
 
     private async Task HandleControlJsonAsync(string json, CancellationToken ct)
@@ -481,6 +482,13 @@ public sealed class RelayClient
             {
                 await _camera.StopAsync();
                 await SendControlAsync(new { t = "cam.state", active = false, name = _camera.CameraName }, ct);
+                break;
+            }
+            case "term.cd" when _config.Permissions.Terminal:
+            {
+                var path = node!["path"]?.GetValue<string>() ?? "";
+                _terminal.SetWorkingDirectory(path);
+                await SendControlAsync(new { t = "term.state", cwd = _terminal.WorkingDirectory }, ct);
                 break;
             }
             case "term.exec" when _config.Permissions.Terminal:

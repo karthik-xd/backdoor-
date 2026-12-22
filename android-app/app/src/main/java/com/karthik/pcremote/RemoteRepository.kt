@@ -545,6 +545,10 @@ class RemoteRepository private constructor(private val context: Context) {
                     bitmap = if (active) _camera.value.bitmap else null
                 )
             }
+            "term.state" -> {
+                val cwd = obj.optString("cwd", _terminalCwd.value)
+                if (cwd.isNotBlank()) _terminalCwd.value = cwd
+            }
             "term.output" -> {
                 val cmd = obj.optString("cmd", "")
                 val stdout = obj.optString("stdout", "")
@@ -826,6 +830,14 @@ class RemoteRepository private constructor(private val context: Context) {
             put("t", "term.exec")
             put("shell", shell)
             put("cmd", command)
+        })
+    }
+
+    fun setTerminalCwd(path: String) {
+        if (path.isBlank()) return
+        sendControl(JSONObject().apply {
+            put("t", "term.cd")
+            put("path", path)
         })
     }
 

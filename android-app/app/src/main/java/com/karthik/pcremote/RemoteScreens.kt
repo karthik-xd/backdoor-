@@ -867,6 +867,10 @@ fun ToolsScreen(
                 files = files,
                 fileStatus = fileStatus,
                 fileClipboard = fileClipboard,
+                onOpenTerminalAt = { dir ->
+                    repo.setTerminalCwd(dir)
+                    mode = 0
+                },
                 modifier = Modifier.weight(1f)
             )
         } else if (mode == 0) {
@@ -1011,6 +1015,7 @@ private fun FileExplorerSection(
     files: List<FileEntry>,
     fileStatus: String?,
     fileClipboard: FileClipboard?,
+    onOpenTerminalAt: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val clipboardManager = LocalClipboardManager.current
@@ -1111,6 +1116,13 @@ private fun FileExplorerSection(
                         Text("New Folder")
                     }
                 }
+                item {
+                    OutlinedButton(onClick = { onOpenTerminalAt(currentDir) }) {
+                        Icon(Icons.Default.Terminal, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Open CMD Here")
+                    }
+                }
                 if (fileClipboard != null) {
                     item {
                         Button(onClick = { repo.pasteClipboard(currentDir) }) {
@@ -1209,7 +1221,7 @@ private fun FileExplorerSection(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
-                                if (entry.isDir) Icons.Default.Folder else Icons.Default.InsertDriveFile,
+                                if (entry.isDir) Icons.Default.Folder else Icons.AutoMirrored.Filled.InsertDriveFile,
                                 contentDescription = null,
                                 tint = if (entry.isDir) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1236,6 +1248,13 @@ private fun FileExplorerSection(
                                                 menuOpen = false
                                                 uploadTargetDir = entry.fullPath
                                                 uploadLauncher.launch(arrayOf("*/*"))
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Open in Terminal") },
+                                            onClick = {
+                                                menuOpen = false
+                                                onOpenTerminalAt(entry.fullPath)
                                             }
                                         )
                                     } else {
