@@ -880,7 +880,8 @@ fun ToolsScreen(
     parentDir: String,
     files: List<FileEntry>,
     fileStatus: String?,
-    fileClipboard: FileClipboard?
+    fileClipboard: FileClipboard?,
+    pendingForceDelete: Pair<String, String>?
 ) {
     var mode by rememberSaveable { mutableIntStateOf(2) } // 0 = Terminal, 1 = Camera, 2 = Files
     var shell by rememberSaveable { mutableStateOf("cmd") }
@@ -926,6 +927,7 @@ fun ToolsScreen(
                 files = files,
                 fileStatus = fileStatus,
                 fileClipboard = fileClipboard,
+                pendingForceDelete = pendingForceDelete,
                 onOpenTerminalAt = { dir ->
                     repo.setTerminalCwd(dir)
                     mode = 0
@@ -1074,6 +1076,7 @@ private fun FileExplorerSection(
     files: List<FileEntry>,
     fileStatus: String?,
     fileClipboard: FileClipboard?,
+    pendingForceDelete: Pair<String, String>?,
     onOpenTerminalAt: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1433,6 +1436,22 @@ private fun FileExplorerSection(
             },
             dismissButton = {
                 TextButton(onClick = { pendingDeleteEntry = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    pendingForceDelete?.let { (path, msg) ->
+        AlertDialog(
+            onDismissRequest = { repo.clearPendingForceDelete() },
+            title = { Text("File Locked by App") },
+            text = { Text("$msg\n\nClose the locking user app(s) and delete?\n$path") },
+            confirmButton = {
+                TextButton(onClick = {
+                    repo.deleteFile(path, force = true)
+                }) { Text("Close App & Delete", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { repo.clearPendingForceDelete() }) { Text("Cancel") }
             }
         )
     }

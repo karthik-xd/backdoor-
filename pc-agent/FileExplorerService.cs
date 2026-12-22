@@ -1,4 +1,7 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
 
 namespace PcAgent;
 
@@ -210,25 +213,265 @@ public sealed class FileExplorerService
         }
     }
 
-    public (bool Ok, string Message) Delete(string path)
+    public sealed record DeleteResult(bool Ok, string Message, bool CanForceDelete = false, string TargetPath = "");
+
+    public DeleteResult Delete(string path, bool closeLockingApps = false)
+    {
+        try
+        {
+            if (!File.Exists(path) && !Directory.Exists(path))
+                return new DeleteResult(false, "Item not found.", false, path);
+
+            var attemptErr = TryDeleteClearingAttributes(path);
+            if (attemptErr is null)
+            {
+                return new DeleteResult(true, $"Deleted {Path.GetFileName(path)}", false, path);
+            }
+
+            // Inspect which processes lock this file/folder using Windows Restart Manager
+            var probeFiles = CollectProbeFiles(path);
+            var locking = RestartManagerHelper.GetLockingProcesses(probeFiles);
+            var killable = locking.Where(IsSafeUserProcessToClose).ToList();
+
+            if (closeLockingApps && killable.Count > 0)
+            {
+                foreach (var lp in killable)
+                {
+                    TryCloseUserProcess(lp.Pid);
+                }
+                Thread.Sleep(350);
+
+                var retryErr = TryDeleteClearingAttributes(path);
+                if (retryErr is null)
+                {
+                    return new DeleteResult(true, $"Closed locking app(s) and deleted {Path.GetFileName(path)}", false, path);
+                }
+                attemptErr = retryErr;
+            }
+
+            if (killable.Count > 0)
+            {
+                var names = string.Join(", ", killable.Select(p => $"{p.Name} ({p.Pid})").Distinct());
+                return new DeleteResult(false, $"In use by: {names}", true, path);
+            }
+
+            if (locking.Count > 0)
+            {
+                var sysNames = string.Join(", ", locking.Select(p => $"{p.Name} ({p.Pid})").Distinct());
+                return new DeleteResult(false, $"Protected or in use by system: {sysNames}", false, path);
+            }
+
+            return new DeleteResult(false, attemptErr.Message, false, path);
+        }
+        catch (Exception ex)
+        {
+            return new DeleteResult(false, ex.Message, false, path);
+        }
+    }
+
+    private static Exception? TryDeleteClearingAttributes(string path)
     {
         try
         {
             if (File.Exists(path))
             {
+                File.SetAttributes(path, FileAttributes.Normal);
                 File.Delete(path);
-                return (true, $"Deleted {Path.GetFileName(path)}");
+                return null;
             }
+
             if (Directory.Exists(path))
             {
+                ClearAttributesRecursive(path);
                 Directory.Delete(path, recursive: true);
-                return (true, $"Deleted folder {Path.GetFileName(path)}");
+                return null;
             }
-            return (false, "Item not found.");
+            return null;
         }
         catch (Exception ex)
         {
-            return (false, ex.Message);
+            // Best-effort partial cleanup inside folder before returning error
+            if (Directory.Exists(path))
+            {
+                DeleteBestEffort(path);
+                if (!Directory.Exists(path)) return null;
+            }
+            return ex;
+        }
+    }
+
+    private static void ClearAttributesRecursive(string dir)
+    {
+        foreach (var file in Directory.EnumerateFiles(dir))
+        {
+            try { File.SetAttributes(file, FileAttributes.Normal); } catch { }
+        }
+        foreach (var sub in Directory.EnumerateDirectories(dir))
+        {
+            try { File.SetAttributes(sub, FileAttributes.Normal); } catch { }
+            ClearAttributesRecursive(sub);
+        }
+        try { File.SetAttributes(dir, FileAttributes.Normal); } catch { }
+    }
+
+    private static void DeleteBestEffort(string dir)
+    {
+        foreach (var file in Directory.EnumerateFiles(dir))
+        {
+            try
+            {
+                File.SetAttributes(file, FileAttributes.Normal);
+                File.Delete(file);
+            }
+            catch { }
+        }
+        foreach (var sub in Directory.EnumerateDirectories(dir))
+        {
+            DeleteBestEffort(sub);
+            try { Directory.Delete(sub, false); } catch { }
+        }
+        try { Directory.Delete(dir, false); } catch { }
+    }
+
+    private static List<string> CollectProbeFiles(string path)
+    {
+        if (File.Exists(path)) return [path];
+        if (!Directory.Exists(path)) return [];
+        return Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories).Take(64).ToList();
+    }
+
+    private static readonly HashSet<string> ProtectedProcessNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "System", "Idle", "smss", "csrss", "wininit", "services", "lsass",
+        "winlogon", "svchost", "dwm", "explorer", "PcAgent", "fontdrvhost"
+    };
+
+    private static bool IsSafeUserProcessToClose(LockingProc proc)
+    {
+        if (proc.Pid <= 4 || proc.Pid == Environment.ProcessId) return false;
+        if (ProtectedProcessNames.Contains(proc.ProcessName)) return false;
+        try
+        {
+            using var p = Process.GetProcessById(proc.Pid);
+            if (ProtectedProcessNames.Contains(p.ProcessName)) return false;
+            var exe = p.MainModule?.FileName ?? "";
+            if (exe.StartsWith(Environment.SystemDirectory, StringComparison.OrdinalIgnoreCase)) return false;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void TryCloseUserProcess(int pid)
+    {
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            if (p.HasExited) return;
+            p.CloseMainWindow();
+            if (!p.WaitForExit(300))
+            {
+                p.Kill(entireProcessTree: true);
+                p.WaitForExit(500);
+            }
+        }
+        catch { }
+    }
+
+    private sealed record LockingProc(int Pid, string Name, string ProcessName);
+
+    private static class RestartManagerHelper
+    {
+        private const int RmRebootReasonNone = 0;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FILETIME { public uint dwLowDateTime, dwHighDateTime; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RM_UNIQUE_PROCESS
+        {
+            public int dwProcessId;
+            public FILETIME ProcessStartTime;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct RM_PROCESS_INFO
+        {
+            public RM_UNIQUE_PROCESS Process;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+            public string strAppName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
+            public string strServiceShortName;
+            public int ApplicationType;
+            public uint AppStatus;
+            public uint TSSessionId;
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool bRestartable;
+        }
+
+        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+        private static extern int RmStartSession(out uint pSessionHandle, int dwSessionFlags, StringBuilder strSessionKey);
+
+        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+        private static extern int RmRegisterResources(
+            uint pSessionHandle,
+            uint nFiles,
+            string[] rgsFileNames,
+            uint nApplications,
+            [In] RM_UNIQUE_PROCESS[]? rgApplications,
+            uint nServices,
+            string[]? rgsServiceNames);
+
+        [DllImport("rstrtmgr.dll")]
+        private static extern int RmGetList(
+            uint dwSessionHandle,
+            out uint pnProcInfoNeeded,
+            ref uint pnProcInfo,
+            [In, Out] RM_PROCESS_INFO[]? rgAffectedApps,
+            ref uint lpdwRebootReasons);
+
+        [DllImport("rstrtmgr.dll")]
+        private static extern int RmEndSession(uint pSessionHandle);
+
+        public static List<LockingProc> GetLockingProcesses(List<string> files)
+        {
+            var result = new List<LockingProc>();
+            if (files.Count == 0) return result;
+
+            var key = new StringBuilder(Guid.NewGuid().ToString("N"));
+            if (RmStartSession(out var handle, 0, key) != 0) return result;
+            try
+            {
+                if (RmRegisterResources(handle, (uint)files.Count, files.ToArray(), 0, null, 0, null) != 0)
+                    return result;
+
+                uint needed = 0, count = 0, reason = RmRebootReasonNone;
+                var rc = RmGetList(handle, out needed, ref count, null, ref reason);
+                if (rc == 234 /* ERROR_MORE_DATA */ && needed > 0)
+                {
+                    var infos = new RM_PROCESS_INFO[needed];
+                    count = needed;
+                    if (RmGetList(handle, out needed, ref count, infos, ref reason) == 0)
+                    {
+                        for (var i = 0; i < count; i++)
+                        {
+                            var pid = infos[i].Process.dwProcessId;
+                            var procName = "";
+                            try { procName = Process.GetProcessById(pid).ProcessName; } catch { }
+                            var appName = string.IsNullOrWhiteSpace(infos[i].strAppName) ? procName : infos[i].strAppName;
+                            result.Add(new LockingProc(pid, appName, procName));
+                        }
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                RmEndSession(handle);
+            }
+            return result;
         }
     }
 

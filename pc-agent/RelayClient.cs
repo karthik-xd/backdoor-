@@ -605,8 +605,17 @@ public sealed class RelayClient
             case "file.delete" when _config.Permissions.FileExplorer:
             {
                 var path = node!["path"]?.GetValue<string>() ?? "";
-                var (ok, msg) = _files.Delete(path);
-                await SendControlAsync(new { t = "file.op_res", op = "delete", ok, message = msg, path }, ct);
+                var force = node["force"]?.GetValue<bool>() ?? false;
+                var res = _files.Delete(path, force);
+                await SendControlAsync(new
+                {
+                    t = "file.op_res",
+                    op = "delete",
+                    ok = res.Ok,
+                    message = res.Message,
+                    path = res.TargetPath,
+                    canForceDelete = res.CanForceDelete
+                }, ct);
                 break;
             }
             case "file.upload_start" when _config.Permissions.FileExplorer:

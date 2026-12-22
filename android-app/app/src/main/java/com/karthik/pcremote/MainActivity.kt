@@ -56,6 +56,7 @@ private fun PcRemoteApp(repo: RemoteRepository) {
     val files by repo.files.collectAsState()
     val fileStatus by repo.fileStatus.collectAsState()
     val fileClipboard by repo.fileClipboard.collectAsState()
+    val pendingForceDelete by repo.pendingForceDelete.collectAsState()
     val audio by repo.audio.collectAsState()
     val apps by repo.apps.collectAsState()
     val runningApps by repo.runningApps.collectAsState()
@@ -180,7 +181,8 @@ private fun PcRemoteApp(repo: RemoteRepository) {
                     parentDir = parentDir,
                     files = files,
                     fileStatus = fileStatus,
-                    fileClipboard = fileClipboard
+                    fileClipboard = fileClipboard,
+                    pendingForceDelete = pendingForceDelete
                 )
                 4 -> PowerAudioScreen(
                     repo = repo,

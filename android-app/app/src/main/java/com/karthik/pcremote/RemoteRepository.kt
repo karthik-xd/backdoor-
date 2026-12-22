@@ -196,6 +196,9 @@ class RemoteRepository private constructor(private val context: Context) {
     private val _fileClipboard = MutableStateFlow<FileClipboard?>(null)
     val fileClipboard: StateFlow<FileClipboard?> = _fileClipboard.asStateFlow()
 
+    private val _pendingForceDelete = MutableStateFlow<Pair<String, String>?>(null)
+    val pendingForceDelete: StateFlow<Pair<String, String>?> = _pendingForceDelete.asStateFlow()
+
     private data class PendingDownload(
         val fileName: String,
         val customUri: Uri?,
@@ -638,7 +641,12 @@ class RemoteRepository private constructor(private val context: Context) {
             "file.op_res" -> {
                 val ok = obj.optBoolean("ok")
                 val msg = obj.optString("message", "")
+                val canForce = obj.optBoolean("canForceDelete", false)
+                val targetPath = obj.optString("path", "")
                 if (msg.isNotBlank()) _fileStatus.value = msg
+                if (!ok && canForce && targetPath.isNotBlank()) {
+                    _pendingForceDelete.value = targetPath to msg
+                }
                 if (ok && _currentDir.value.isNotBlank()) {
                     listFiles(_currentDir.value)
                 }
@@ -957,11 +965,17 @@ class RemoteRepository private constructor(private val context: Context) {
         if (clip.isMove) _fileClipboard.value = null
     }
 
-    fun deleteFile(path: String) {
+    fun deleteFile(path: String, force: Boolean = false) {
+        _pendingForceDelete.value = null
         sendControl(JSONObject().apply {
             put("t", "file.delete")
             put("path", path)
+            put("force", force)
         })
+    }
+
+    fun clearPendingForceDelete() {
+        _pendingForceDelete.value = null
     }
 
     fun downloadFileFromPc(entry: FileEntry, customTargetUri: Uri? = null) {
