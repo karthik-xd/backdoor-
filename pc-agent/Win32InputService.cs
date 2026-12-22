@@ -131,25 +131,44 @@ public static class Win32InputService
         return false;
     }
 
+    [DllImport("user32.dll")]
+    private static extern bool SetCursorPos(int X, int Y);
+
     public static void HandleMouse(int dx, int dy, double? normX, double? normY, string? btn, string act, int sx, int sy)
     {
-        var inputs = new List<INPUT>(4);
-
         if (normX.HasValue && normY.HasValue)
         {
+            var vx = GetSystemMetrics(SmXVirtualScreen);
+            var vy = GetSystemMetrics(SmYVirtualScreen);
+            var vw = Math.Max(1, GetSystemMetrics(SmCxVirtualScreen));
+            var vh = Math.Max(1, GetSystemMetrics(SmCyVirtualScreen));
+            var px = (int)Math.Round(vx + Math.Clamp(normX.Value, 0.0, 1.0) * vw);
+            var py = (int)Math.Round(vy + Math.Clamp(normY.Value, 0.0, 1.0) * vh);
+            SetCursorPos(px, py);
+
             var ax = (int)Math.Clamp(normX.Value * 65535.0, 0, 65535);
             var ay = (int)Math.Clamp(normY.Value * 65535.0, 0, 65535);
-            inputs.Add(MakeMouseInput(ax, ay, 0, MouseEventMove | MouseEventAbsolute | MouseEventVirtualDesk));
+            var moveInput = new[] { MakeMouseInput(ax, ay, 0, MouseEventMove | MouseEventAbsolute | MouseEventVirtualDesk) };
+            SendInput(1, moveInput, Marshal.SizeOf<INPUT>());
+
+            if (btn is not null && act is "click" or "double")
+            {
+                Thread.Sleep(12);
+            }
         }
         else if (dx != 0 || dy != 0)
         {
-            inputs.Add(MakeMouseInput(dx, dy, 0, MouseEventMove));
+            var moveInput = new[] { MakeMouseInput(dx, dy, 0, MouseEventMove) };
+            SendInput(1, moveInput, Marshal.SizeOf<INPUT>());
         }
 
-        if (sy != 0)
-            inputs.Add(MakeMouseInput(0, 0, (uint)sy, MouseEventWheel));
-        if (sx != 0)
-            inputs.Add(MakeMouseInput(0, 0, (uint)sx, MouseEventHWheel));
+        if (sy != 0 || sx != 0)
+        {
+            var wheelInputs = new List<INPUT>(2);
+            if (sy != 0) wheelInputs.Add(MakeMouseInput(0, 0, (uint)sy, MouseEventWheel));
+            if (sx != 0) wheelInputs.Add(MakeMouseInput(0, 0, (uint)sx, MouseEventHWheel));
+            SendInput((uint)wheelInputs.Count, wheelInputs.ToArray(), Marshal.SizeOf<INPUT>());
+        }
 
         var (downFlag, upFlag) = btn switch
         {
@@ -159,32 +178,44 @@ public static class Win32InputService
             _ => (0u, 0u)
         };
 
-        if (downFlag != 0)
-        {
-            switch (act)
-            {
-                case "down":
-                    inputs.Add(MakeMouseInput(0, 0, 0, downFlag));
-                    break;
-                case "up":
-                    inputs.Add(MakeMouseInput(0, 0, 0, upFlag));
-                    break;
-                case "click":
-                    inputs.Add(MakeMouseInput(0, 0, 0, downFlag));
-                    inputs.Add(MakeMouseInput(0, 0, 0, upFlag));
-                    break;
-                case "double":
-                    inputs.Add(MakeMouseInput(0, 0, 0, downFlag));
-                    inputs.Add(MakeMouseInput(0, 0, 0, upFlag));
-                    inputs.Add(MakeMouseInput(0, 0, 0, downFlag));
-                    inputs.Add(MakeMouseInput(0, 0, 0, upFlag));
-                    break;
-            }
-        }
+        if (downFlag == 0) return;
 
-        if (inputs.Count > 0)
+        switch (act)
         {
-            SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf<INPUT>());
+            case "down":
+            {
+                var arr = new[] { MakeMouseInput(0, 0, 0, downFlag) };
+                SendInput(1, arr, Marshal.SizeOf<INPUT>());
+                break;
+            }
+            case "up":
+            {
+                var arr = new[] { MakeMouseInput(0, 0, 0, upFlag) };
+                SendInput(1, arr, Marshal.SizeOf<INPUT>());
+                break;
+            }
+            case "click":
+            {
+                var down = new[] { MakeMouseInput(0, 0, 0, downFlag) };
+                SendInput(1, down, Marshal.SizeOf<INPUT>());
+                Thread.Sleep(20);
+                var up = new[] { MakeMouseInput(0, 0, 0, upFlag) };
+                SendInput(1, up, Marshal.SizeOf<INPUT>());
+                break;
+            }
+            case "double":
+            {
+                for (var i = 0; i < 2; i++)
+                {
+                    var down = new[] { MakeMouseInput(0, 0, 0, downFlag) };
+                    SendInput(1, down, Marshal.SizeOf<INPUT>());
+                    Thread.Sleep(15);
+                    var up = new[] { MakeMouseInput(0, 0, 0, upFlag) };
+                    SendInput(1, up, Marshal.SizeOf<INPUT>());
+                    if (i == 0) Thread.Sleep(35);
+                }
+                break;
+            }
         }
     }
 

@@ -11,7 +11,9 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.gestures.detectTapGestures
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -452,41 +454,55 @@ fun FullscreenTouchScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 8.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text(
-                        if (screen.streaming) screen.appName
-                        else "Desktop hidden",
-                        style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    LazyRow(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        FilterChip(
-                            selected = scrollMode,
-                            onClick = { scrollMode = !scrollMode },
-                            label = { Text(if (scrollMode) "Scroll" else "Drag") }
-                        )
-                        FilterChip(
-                            selected = screen.maxWidth == 960,
-                            onClick = { repo.updateStreamConfig(960, 24, 50) },
-                            label = { Text("540p") }
-                        )
-                        FilterChip(
-                            selected = screen.maxWidth == 1280,
-                            onClick = { repo.updateStreamConfig(1280, 30, 60) },
-                            label = { Text("720p") }
-                        )
-                        IconButton(onClick = { showKeyboard = !showKeyboard }) {
-                            Icon(Icons.Default.Keyboard, contentDescription = "Keyboard")
+                        item {
+                            Text(
+                                if (screen.streaming) screen.appName else "Desktop hidden",
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1
+                            )
                         }
-                        IconButton(onClick = onToggleFullscreen) {
-                            Icon(Icons.Default.Fullscreen, contentDescription = "Fullscreen Mode")
+                        item {
+                            FilterChip(
+                                selected = scrollMode,
+                                onClick = { scrollMode = !scrollMode },
+                                label = { Text(if (scrollMode) "Scroll" else "Drag") }
+                            )
                         }
+                        item {
+                            FilterChip(
+                                selected = screen.maxWidth == 960,
+                                onClick = { repo.updateStreamConfig(960, 24, 50) },
+                                label = { Text("540p") }
+                            )
+                        }
+                        item {
+                            FilterChip(
+                                selected = screen.maxWidth == 1280,
+                                onClick = { repo.updateStreamConfig(1280, 30, 60) },
+                                label = { Text("720p") }
+                            )
+                        }
+                        item {
+                            FilterChip(
+                                selected = screen.maxWidth == 1920,
+                                onClick = { repo.updateStreamConfig(1920, 30, 72) },
+                                label = { Text("1080p") }
+                            )
+                        }
+                    }
+                    IconButton(onClick = { showKeyboard = !showKeyboard }) {
+                        Icon(Icons.Default.Keyboard, contentDescription = "Keyboard")
+                    }
+                    FilledTonalIconButton(onClick = onToggleFullscreen) {
+                        Icon(Icons.Default.Fullscreen, contentDescription = "Fullscreen Mode")
                     }
                 }
             }
@@ -541,14 +557,25 @@ fun FullscreenTouchScreen(
                 }
             }
         } else {
-            val mapTouchToImageNorm: (Offset) -> Pair<Double, Double> = { pos ->
-                val w = boxSize.width.toFloat().coerceAtLeast(1f)
-                val h = boxSize.height.toFloat().coerceAtLeast(1f)
-                val ux = (pos.x - offset.x - w / 2f) / scale + w / 2f
-                val uy = (pos.y - offset.y - h / 2f) / scale + h / 2f
+            val touchScope = rememberCoroutineScope()
+            val currentBmp by rememberUpdatedState(bmp)
+            val currentBoxSize by rememberUpdatedState(boxSize)
+            val currentScrollMode by rememberUpdatedState(scrollMode)
+            val currentScale by rememberUpdatedState(scale)
+            val currentOffset by rememberUpdatedState(offset)
 
-                val bmpW = bmp.width.toFloat().coerceAtLeast(1f)
-                val bmpH = bmp.height.toFloat().coerceAtLeast(1f)
+            var pendingTapJob by remember { mutableStateOf<Job?>(null) }
+            var lastTapTime by remember { mutableLongStateOf(0L) }
+            var lastTapPos by remember { mutableStateOf(Offset.Zero) }
+
+            val mapTouchToImageNorm: (Offset) -> Pair<Double, Double> = { pos ->
+                val w = currentBoxSize.width.toFloat().coerceAtLeast(1f)
+                val h = currentBoxSize.height.toFloat().coerceAtLeast(1f)
+                val ux = (pos.x - currentOffset.x - w / 2f) / currentScale + w / 2f
+                val uy = (pos.y - currentOffset.y - h / 2f) / currentScale + h / 2f
+
+                val bmpW = currentBmp.width.toFloat().coerceAtLeast(1f)
+                val bmpH = currentBmp.height.toFloat().coerceAtLeast(1f)
                 val fit = minOf(w / bmpW, h / bmpH)
                 val drawnW = bmpW * fit
                 val drawnH = bmpH * fit
@@ -566,10 +593,11 @@ fun FullscreenTouchScreen(
                     .weight(1f)
                     .background(Color.Black)
                     .onSizeChanged { boxSize = it }
-                    .pointerInput(boxSize, bmp.width, bmp.height, scrollMode) {
+                    .pointerInput(Unit) {
                         val slop = viewConfiguration.touchSlop
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
+                            val downTime = System.currentTimeMillis()
                             var prevPos = down.position
                             var dragging1Finger = false
                             var zooming = false
@@ -581,16 +609,44 @@ fun FullscreenTouchScreen(
                                 val event = awaitPointerEvent()
                                 val pressed = event.changes.filter { it.pressed }
                                 if (pressed.isEmpty()) {
-                                    if (dragging1Finger && !scrollMode) {
+                                    if (dragging1Finger && !currentScrollMode) {
                                         val (nx, ny) = mapTouchToImageNorm(prevPos)
                                         repo.sendMouseAbsolute(nx, ny, "left", "up")
+                                    } else if (!dragging1Finger && !zooming) {
+                                        val upTime = System.currentTimeMillis()
+                                        val heldMs = upTime - downTime
+                                        val (nx, ny) = mapTouchToImageNorm(down.position)
+                                        if (heldMs >= 450L) {
+                                            pendingTapJob?.cancel()
+                                            pendingTapJob = null
+                                            lastTapTime = 0L
+                                            repo.sendMouseAbsolute(nx, ny, "left", "double")
+                                        } else if (pendingTapJob?.isActive == true &&
+                                            (upTime - lastTapTime) <= 240L &&
+                                            (down.position - lastTapPos).getDistance() <= 80f
+                                        ) {
+                                            pendingTapJob?.cancel()
+                                            pendingTapJob = null
+                                            lastTapTime = 0L
+                                            repo.sendMouseAbsolute(nx, ny, "right", "click")
+                                        } else {
+                                            lastTapTime = upTime
+                                            lastTapPos = down.position
+                                            pendingTapJob?.cancel()
+                                            pendingTapJob = touchScope.launch {
+                                                delay(190L)
+                                                repo.sendMouseAbsolute(nx, ny, "left", "click")
+                                            }
+                                        }
                                     }
                                     break
                                 }
 
                                 if (pressed.size >= 2) {
                                     zooming = true
-                                    if (dragging1Finger && !scrollMode) {
+                                    pendingTapJob?.cancel()
+                                    pendingTapJob = null
+                                    if (dragging1Finger && !currentScrollMode) {
                                         val (nx, ny) = mapTouchToImageNorm(prevPos)
                                         repo.sendMouseAbsolute(nx, ny, "left", "up")
                                         dragging1Finger = false
@@ -605,8 +661,10 @@ fun FullscreenTouchScreen(
                                     val totalDist = (curr - down.position).getDistance()
                                     if (!dragging1Finger && totalDist > slop) {
                                         dragging1Finger = true
+                                        pendingTapJob?.cancel()
+                                        pendingTapJob = null
                                         val (sx, sy) = mapTouchToImageNorm(down.position)
-                                        if (scrollMode) {
+                                        if (currentScrollMode) {
                                             repo.sendMouseAbsolute(sx, sy, "none", "move")
                                             movedToStart = true
                                         } else {
@@ -617,17 +675,17 @@ fun FullscreenTouchScreen(
                                         val dx = curr.x - prevPos.x
                                         val dy = curr.y - prevPos.y
                                         prevPos = curr
-                                        if (scrollMode) {
+                                        if (currentScrollMode) {
                                             if (!movedToStart) {
                                                 val (sx, sy) = mapTouchToImageNorm(down.position)
                                                 repo.sendMouseAbsolute(sx, sy, "none", "move")
                                                 movedToStart = true
                                             }
-                                            accumScrollY += dy * 2.5f
-                                            accumScrollX -= dx * 2.5f
+                                            accumScrollY += dy * 5f
+                                            accumScrollX -= dx * 5f
                                             val iy = accumScrollY.roundToInt()
                                             val ix = accumScrollX.roundToInt()
-                                            if (abs(iy) >= 12 || abs(ix) >= 12) {
+                                            if (abs(iy) >= 40 || abs(ix) >= 40) {
                                                 repo.sendMouseScroll(iy, ix)
                                                 accumScrollY = 0f
                                                 accumScrollX = 0f
@@ -641,22 +699,6 @@ fun FullscreenTouchScreen(
                                 }
                             }
                         }
-                    }
-                    .pointerInput(boxSize, bmp.width, bmp.height) {
-                        detectTapGestures(
-                            onTap = { pos ->
-                                val (nx, ny) = mapTouchToImageNorm(pos)
-                                repo.sendMouseAbsolute(nx, ny, "left", "click")
-                            },
-                            onDoubleTap = { pos ->
-                                val (nx, ny) = mapTouchToImageNorm(pos)
-                                repo.sendMouseAbsolute(nx, ny, "right", "click")
-                            },
-                            onLongPress = { pos ->
-                                val (nx, ny) = mapTouchToImageNorm(pos)
-                                repo.sendMouseAbsolute(nx, ny, "left", "double")
-                            }
-                        )
                     },
                 contentAlignment = Alignment.Center
             ) {
