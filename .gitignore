@@ -1,0 +1,26 @@
+# .NET
+bin/
+obj/
+*.user
+*.suo
+*.vs/
+publish/
+
+# Local PC agent runtime secrets / pairing state
+pc-agent/config.local.json
+pc-agent/pairing.json
+
+# Android / Gradle
+android-app/.gradle/
+android-app/local.properties
+android-app/build/
+android-app/app/build/
+android-app/*.iml
+android-app/.idea/
+*.apk
+*.aab
+
+# OS / Logs
+.DS_Store
+Thumbs.db
+*.log
