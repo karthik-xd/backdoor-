@@ -58,6 +58,7 @@ private fun PcRemoteApp(repo: RemoteRepository) {
     val fileClipboard by repo.fileClipboard.collectAsState()
     val audio by repo.audio.collectAsState()
     val apps by repo.apps.collectAsState()
+    val runningApps by repo.runningApps.collectAsState()
     val macros by repo.macros.collectAsState()
     val contextApp by repo.contextApp.collectAsState()
     val contextActions by repo.contextActions.collectAsState()
@@ -167,7 +168,7 @@ private fun PcRemoteApp(repo: RemoteRepository) {
                     isFullscreen = isFullscreen,
                     onToggleFullscreen = { isFullscreen = !isFullscreen }
                 )
-                2 -> AppsMacrosScreen(repo, apps, macros, contextApp, contextActions)
+                2 -> AppsMacrosScreen(repo, apps, runningApps, macros, contextApp, contextActions)
                 3 -> ToolsScreen(
                     repo = repo,
                     camera = camera,

@@ -340,6 +340,7 @@ public sealed class RelayClient
             apps = _config.Apps.Select(a => new { id = a.Id, name = a.Name, autoStream = a.AutoStream }),
             macros = _config.Macros.Select(m => new { id = m.Id, name = m.Name })
         }, ct);
+        await SendRunningAppsAsync(ct);
         await SendControlAsync(new { t = "term.state", cwd = _terminal.WorkingDirectory }, ct);
     }
 
@@ -446,6 +447,34 @@ public sealed class RelayClient
             {
                 var id = node!["id"]?.GetValue<string>() ?? "";
                 _apps.RunMacro(id);
+                break;
+            }
+            case "app.focus" when _config.Permissions.AppLauncher:
+            {
+                var hwnd = node!["hwnd"]?.GetValue<long>() ?? 0;
+                AppControlService.FocusWindow(hwnd);
+                _streamEnabled = true;
+                _capture.ResetHash();
+                await SendRunningAppsAsync(ct);
+                break;
+            }
+            case "app.close" when _config.Permissions.AppLauncher:
+            {
+                var hwnd = node!["hwnd"]?.GetValue<long>() ?? 0;
+                AppControlService.CloseWindow(hwnd);
+                await Task.Delay(150, ct);
+                await SendRunningAppsAsync(ct);
+                break;
+            }
+            case "app.pin" when _config.Permissions.AppLauncher:
+            {
+                var name = node!["name"]?.GetValue<string>() ?? "";
+                var exePath = node["exePath"]?.GetValue<string>() ?? "";
+                var processName = node["processName"]?.GetValue<string>() ?? "";
+                if (_apps.PinApp(name, exePath, processName, _configPath))
+                {
+                    await SendInitialStateAsync(ct);
+                }
                 break;
             }
             case "screen.config":
@@ -666,10 +695,29 @@ public sealed class RelayClient
         }
     }
 
+    private async Task SendRunningAppsAsync(CancellationToken ct)
+    {
+        var open = _apps.GetOpenWindows();
+        await SendControlAsync(new
+        {
+            t = "app.running",
+            windows = open.Select(w => new
+            {
+                hwnd = w.Hwnd,
+                process = w.ProcessName,
+                title = w.Title,
+                exePath = w.ExePath,
+                active = w.Active,
+                minimized = w.Minimized
+            })
+        }, ct);
+    }
+
     private async Task StreamAndContextLoopAsync(CancellationToken ct)
     {
         string? lastProcess = null;
         string? lastStateKey = null;
+        string? lastRunningKey = null;
         var frameCounter = 0;
 
         while (!ct.IsCancellationRequested)
@@ -679,6 +727,29 @@ public sealed class RelayClient
             {
                 await Task.Delay(250, ct);
                 continue;
+            }
+
+            if ((frameCounter % 15) == 0)
+            {
+                var open = _apps.GetOpenWindows();
+                var runKey = string.Join("|", open.Select(w => $"{w.Hwnd}:{(w.Active ? 1 : 0)}:{(w.Minimized ? 1 : 0)}:{w.Title}"));
+                if (!string.Equals(runKey, lastRunningKey, StringComparison.Ordinal))
+                {
+                    lastRunningKey = runKey;
+                    await SendControlAsync(new
+                    {
+                        t = "app.running",
+                        windows = open.Select(w => new
+                        {
+                            hwnd = w.Hwnd,
+                            process = w.ProcessName,
+                            title = w.Title,
+                            exePath = w.ExePath,
+                            active = w.Active,
+                            minimized = w.Minimized
+                        })
+                    }, ct);
+                }
             }
 
             var fg = _capture.GetForegroundInfo();

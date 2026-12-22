@@ -745,6 +745,7 @@ fun FullscreenTouchScreen(
 fun AppsMacrosScreen(
     repo: RemoteRepository,
     apps: List<AppItem>,
+    runningApps: List<RunningAppItem>,
     macros: List<MacroItem>,
     contextApp: String,
     contextActions: List<ContextAction>
@@ -774,7 +775,54 @@ fun AppsMacrosScreen(
         }
 
         item {
-            Text("Apps", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text("Running on PC (${runningApps.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        }
+        if (runningApps.isEmpty()) {
+            item {
+                Text("No open apps detected on PC.", style = MaterialTheme.typography.bodySmall)
+            }
+        } else {
+            items(runningApps, key = { it.hwnd }) { win ->
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { repo.focusRunningApp(win.hwnd, openFullscreen = true) }
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "${win.process}${if (win.active) " (Active)" else if (win.minimized) " (Minimized)" else ""}",
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (win.active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(win.title, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { repo.focusRunningApp(win.hwnd, openFullscreen = true) }) {
+                                Text("Open")
+                            }
+                            if (win.exePath.isNotBlank()) {
+                                OutlinedButton(onClick = { repo.pinRunningApp(win) }) {
+                                    Text("Pin")
+                                }
+                            }
+                            TextButton(onClick = { repo.closeRunningApp(win.hwnd) }) {
+                                Text("Close", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Text("Saved Apps", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(6.dp))
             LazyVerticalGrid(
                 columns = GridCells.Fixed(2),

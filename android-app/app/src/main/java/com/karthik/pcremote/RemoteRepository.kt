@@ -46,6 +46,14 @@ data class PairedPc(
 
 data class AppItem(val id: String, val name: String, val autoStream: Boolean)
 data class MacroItem(val id: String, val name: String)
+data class RunningAppItem(
+    val hwnd: Long,
+    val process: String,
+    val title: String,
+    val exePath: String,
+    val active: Boolean,
+    val minimized: Boolean
+)
 data class ContextAction(
     val label: String,
     val vk: Int,
@@ -136,6 +144,9 @@ class RemoteRepository private constructor(private val context: Context) {
 
     private val _apps = MutableStateFlow<List<AppItem>>(emptyList())
     val apps: StateFlow<List<AppItem>> = _apps.asStateFlow()
+
+    private val _runningApps = MutableStateFlow<List<RunningAppItem>>(emptyList())
+    val runningApps: StateFlow<List<RunningAppItem>> = _runningApps.asStateFlow()
 
     private val _macros = MutableStateFlow<List<MacroItem>>(emptyList())
     val macros: StateFlow<List<MacroItem>> = _macros.asStateFlow()
@@ -489,6 +500,24 @@ class RemoteRepository private constructor(private val context: Context) {
                 _apps.value = apps
                 _macros.value = macros
             }
+            "app.running" -> {
+                val arr = obj.optJSONArray("windows") ?: JSONArray()
+                _runningApps.value = buildList {
+                    for (i in 0 until arr.length()) {
+                        val w = arr.getJSONObject(i)
+                        add(
+                            RunningAppItem(
+                                hwnd = w.optLong("hwnd"),
+                                process = w.optString("process"),
+                                title = w.optString("title"),
+                                exePath = w.optString("exePath"),
+                                active = w.optBoolean("active"),
+                                minimized = w.optBoolean("minimized")
+                            )
+                        )
+                    }
+                }
+            }
             "app.context" -> {
                 val proc = obj.optString("process", "desktop")
                 val title = obj.optString("title", proc)
@@ -801,6 +830,33 @@ class RemoteRepository private constructor(private val context: Context) {
         sendControl(JSONObject().apply {
             put("t", "app.macro")
             put("id", macroId)
+        })
+    }
+
+    fun focusRunningApp(hwnd: Long, openFullscreen: Boolean = false) {
+        sendControl(JSONObject().apply {
+            put("t", "app.focus")
+            put("hwnd", hwnd)
+        })
+        if (openFullscreen) {
+            _autoOpenStreamEvent.value = System.currentTimeMillis()
+        }
+    }
+
+    fun closeRunningApp(hwnd: Long) {
+        sendControl(JSONObject().apply {
+            put("t", "app.close")
+            put("hwnd", hwnd)
+        })
+    }
+
+    fun pinRunningApp(app: RunningAppItem) {
+        if (app.exePath.isBlank()) return
+        sendControl(JSONObject().apply {
+            put("t", "app.pin")
+            put("name", app.process)
+            put("exePath", app.exePath)
+            put("processName", app.process)
         })
     }
 
