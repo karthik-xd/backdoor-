@@ -7,6 +7,7 @@ import java.nio.ByteOrder
 import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.KeyPairGenerator
+import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.SecureRandom
 import java.security.Signature
@@ -250,6 +251,22 @@ object CryptoManager {
         val isLast = bb.get().toInt() != 0
         val data = payload.copyOfRange(1 + idLen + 9, payload.size)
         return FileChunk(id, offset, isLast, data)
+    }
+
+    fun sha256(data: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(data)
+
+    fun decryptAesGcmBase64(key32: ByteArray, b64: String): ByteArray? {
+        return try {
+            val raw = Base64.decode(b64.trim(), Base64.DEFAULT)
+            if (raw.size < 12 + 16) return null
+            val nonce = raw.copyOfRange(0, 12)
+            val cipherAndTag = raw.copyOfRange(12, raw.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key32, "AES"), GCMParameterSpec(128, nonce))
+            cipher.doFinal(cipherAndTag)
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun parseScreenPayload(payload: ByteArray): ScreenFrame? {

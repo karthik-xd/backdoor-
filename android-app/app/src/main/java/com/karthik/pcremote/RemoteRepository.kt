@@ -11,10 +11,12 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Base64
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -126,7 +128,7 @@ class RemoteRepository private constructor(private val context: Context) {
 
     private val client = OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
-        .connectTimeout(45, TimeUnit.SECONDS)
+        .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
@@ -312,10 +314,58 @@ class RemoteRepository private constructor(private val context: Context) {
         reconnectJob = scope.launch {
             delay(delaySec * 1000L)
             if (shouldStayConnected && socket == null) {
-                openSocket(pc.relayUrl, pc.deviceId) { ws ->
-                    sendAuthHello(ws, pc)
+                val targetPc = activePc ?: pc
+                val discovered = discoverUpdatedRelayUrl(targetPc)
+                val finalPc = if (discovered != null && discovered != targetPc.relayUrl) {
+                    val updated = targetPc.copy(relayUrl = discovered)
+                    activePc = updated
+                    val newList = _pairedPcs.value.map { if (it.deviceId == updated.deviceId) updated else it }
+                    _pairedPcs.value = newList
+                    savePairedPcs(newList)
+                    updated
+                } else {
+                    targetPc
+                }
+                openSocket(finalPc.relayUrl, finalPc.deviceId) { ws ->
+                    sendAuthHello(ws, finalPc)
                 }
             }
+        }
+    }
+
+    private suspend fun discoverUpdatedRelayUrl(pc: PairedPc): String? = withContext(Dispatchers.IO) {
+        if (pc.pcIdentityPub.isBlank()) return@withContext null
+        try {
+            val topicHash = CryptoManager.sha256("backdoor-topic-v1:${pc.pcIdentityPub}".toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+                .take(32)
+            val key = CryptoManager.sha256("backdoor-relay-key-v1:${pc.pcIdentityPub}".toByteArray(Charsets.UTF_8))
+            val req = Request.Builder().url("https://ntfy.sh/bd-$topicHash/json?poll=1&since=all").build()
+            val bodyText = client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext null
+                resp.body?.string()
+            } ?: return@withContext null
+
+            val lines = bodyText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList().asReversed()
+            for (line in lines) {
+                val outer = JSONObject(line)
+                val encMsg = outer.optString("message")
+                if (encMsg.isBlank()) continue
+                val plainBytes = CryptoManager.decryptAesGcmBase64(key, encMsg) ?: continue
+                val inner = JSONObject(String(plainBytes, Charsets.UTF_8))
+                val devId = inner.optString("deviceId")
+                val url = inner.optString("relayUrl")
+                val ts = inner.optLong("ts")
+                val sig = inner.optString("sig")
+                if (devId != pc.deviceId || !url.startsWith("wss://")) continue
+                val sigData = "$devId|$url|$ts".toByteArray(Charsets.UTF_8)
+                if (CryptoManager.verifyBase64(pc.pcIdentityPub, sigData, sig)) {
+                    return@withContext url
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
         }
     }
 

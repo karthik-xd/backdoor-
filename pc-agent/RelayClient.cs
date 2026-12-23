@@ -28,6 +28,7 @@ public sealed class RelayClient
 
     public string StatusSummary { get; private set; } = "Disconnected";
     public string? ActivePhoneName { get; private set; }
+    public string? LocalSocketUrlOverride { get; set; }
     public Func<string, string, Task<bool>>? ApprovalHandler { get; set; }
     public event Action? StateChanged;
 
@@ -152,11 +153,14 @@ public sealed class RelayClient
         using var ws = new ClientWebSocket();
         ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
 
-        Console.WriteLine($"[relay] Connecting to {_config.RelayUrl} as {_config.DeviceId}...");
+        var targetUrl = string.IsNullOrWhiteSpace(LocalSocketUrlOverride) ? _config.RelayUrl : LocalSocketUrlOverride!;
+        Console.WriteLine($"[relay] Connecting to {targetUrl} as {_config.DeviceId}...");
         SetStatus($"Connecting to {_config.RelayUrl}...");
-        await ws.ConnectAsync(new Uri(_config.RelayUrl), ct);
+        await ws.ConnectAsync(new Uri(targetUrl), ct);
         _socket = ws;
-        SetStatus("Connected to Relay (waiting for phone)");
+        SetStatus(string.IsNullOrWhiteSpace(LocalSocketUrlOverride)
+            ? "Connected to Relay (waiting for phone)"
+            : $"Internet Ready: {_config.RelayUrl}");
 
         var regJson = JsonSerializer.Serialize(new
         {

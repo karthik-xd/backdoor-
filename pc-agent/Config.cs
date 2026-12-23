@@ -7,6 +7,7 @@ public sealed class AgentConfig
     public string DeviceId { get; set; } = $"pc-{Guid.NewGuid().ToString("N")[..8]}";
     public string DeviceName { get; set; } = Environment.MachineName;
     public string RelayUrl { get; set; } = "ws://localhost:8080/ws";
+    public bool AutoInternetTunnel { get; set; } = false;
     public string PcIdentityPrivatePkcs8 { get; set; } = "";
     public string PcIdentityPublicSpki { get; set; } = "";
 

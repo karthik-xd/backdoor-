@@ -24,11 +24,47 @@ public static class TrayGuiHost
                 ShutdownMode = ShutdownMode.OnExplicitShutdown
             };
 
+            using var internetRelay = new InternetRelayService();
             var client = new RelayClient(config, configPath);
             var agentCts = new CancellationTokenSource();
-            var agentTask = Task.Run(() => client.RunAsync(agentCts.Token));
+            var agentTask = config.AutoInternetTunnel
+                ? Task.CompletedTask
+                : Task.Run(() => client.RunAsync(agentCts.Token));
 
             ControlWindow? window = null;
+            void RestartAgent()
+            {
+                agentCts.Cancel();
+                agentCts = new CancellationTokenSource();
+                agentTask = Task.Run(() => client.RunAsync(agentCts.Token));
+            }
+
+            Task? inFlightInternet = null;
+            var internetGate = new object();
+
+            Task ActivateInternetTunnelAsync(bool showQrIfUnpaired)
+            {
+                lock (internetGate)
+                {
+                    if (inFlightInternet is { IsCompleted: false })
+                        return inFlightInternet;
+                    inFlightInternet = RunAsync();
+                    return inFlightInternet;
+                }
+
+                async Task RunAsync()
+                {
+                    void SetWindowStatus(string msg) => app.Dispatcher.BeginInvoke(() => window?.SetTransientStatus(msg));
+                    var wssUrl = await internetRelay.StartInternetTunnelAsync(config, SetWindowStatus, CancellationToken.None);
+                    config.RelayUrl = wssUrl;
+                    config.AutoInternetTunnel = true;
+                    config.Save(configPath);
+                    client.LocalSocketUrlOverride = "ws://127.0.0.1:8080/ws";
+                    RestartAgent();
+                    await app.Dispatcher.BeginInvoke(() => window?.OnInternetTunnelStarted(wssUrl, showQrIfUnpaired && config.PairedPhones.Count == 0));
+                }
+            }
+
             void ShowOrActivateWindow()
             {
                 app.Dispatcher.Invoke(() =>
@@ -39,17 +75,15 @@ public static class TrayGuiHost
                             config,
                             configPath,
                             client,
+                            internetRelay,
                             isStartupEnabled,
                             setStartupEnabled,
-                            onRestartAgent: () =>
-                            {
-                                agentCts.Cancel();
-                                agentCts = new CancellationTokenSource();
-                                agentTask = Task.Run(() => client.RunAsync(agentCts.Token));
-                            },
+                            onRestartAgent: RestartAgent,
+                            onActivateInternet: () => ActivateInternetTunnelAsync(showQrIfUnpaired: true),
                             onExitApp: () =>
                             {
                                 agentCts.Cancel();
+                                internetRelay.Dispose();
                                 app.Shutdown();
                             });
                     }
@@ -105,9 +139,35 @@ public static class TrayGuiHost
                 ShowOrActivateWindow();
             }
 
+            if (config.AutoInternetTunnel)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try { await ActivateInternetTunnelAsync(showQrIfUnpaired: startWindowVisible); }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"[internet] Auto-start failed: {ex.Message}");
+                        RestartAgent();
+                    }
+                });
+            }
+
+            _ = Task.Run(async () =>
+            {
+                while (!signalCts.IsCancellationRequested)
+                {
+                    await Task.Delay(TimeSpan.FromHours(4), signalCts.Token);
+                    if (config.AutoInternetTunnel && config.RelayUrl.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
+                    {
+                        await internetRelay.PublishRelayDiscoveryAsync(config, config.RelayUrl, signalCts.Token);
+                    }
+                }
+            }, signalCts.Token);
+
             app.Run();
             signalCts.Cancel();
             agentCts.Cancel();
+            internetRelay.Dispose();
             trayIcon.Visible = false;
             try { agentTask.Wait(1000); } catch { }
         });
@@ -123,13 +183,16 @@ internal sealed class ControlWindow : Window
     private readonly AgentConfig _config;
     private readonly string _configPath;
     private readonly RelayClient _client;
+    private readonly InternetRelayService _internetRelay;
     private readonly Func<bool> _isStartupEnabled;
     private readonly Action<bool> _setStartupEnabled;
     private readonly Action _onRestartAgent;
+    private readonly Func<Task> _onActivateInternet;
     private readonly Action _onExitApp;
 
     private readonly TextBlock _statusText;
     private readonly System.Windows.Controls.TextBox _relayBox;
+    private readonly System.Windows.Controls.Button _internetBtn;
     private readonly System.Windows.Controls.Image _qrImage;
     private readonly TextBlock _pinText;
     private readonly StackPanel _qrPanel;
@@ -141,17 +204,21 @@ internal sealed class ControlWindow : Window
         AgentConfig config,
         string configPath,
         RelayClient client,
+        InternetRelayService internetRelay,
         Func<bool> isStartupEnabled,
         Action<bool> setStartupEnabled,
         Action onRestartAgent,
+        Func<Task> onActivateInternet,
         Action onExitApp)
     {
         _config = config;
         _configPath = configPath;
         _client = client;
+        _internetRelay = internetRelay;
         _isStartupEnabled = isStartupEnabled;
         _setStartupEnabled = setStartupEnabled;
         _onRestartAgent = onRestartAgent;
+        _onActivateInternet = onActivateInternet;
         _onExitApp = onExitApp;
 
         Title = $"Backdoor PC — {config.DeviceName}";
@@ -185,23 +252,24 @@ internal sealed class ControlWindow : Window
         root.Children.Add(_statusText);
 
         // Relay Mode
-        root.Children.Add(MakeSectionTitle("Relay Mode (USB or Internet wss://)"));
+        root.Children.Add(MakeSectionTitle("Relay Mode (Internet or USB)"));
         var modeRow = new WrapPanel { Margin = new Thickness(0, 4, 0, 6) };
+        _internetBtn = MakeButton("Use Internet (Free)", async (_, _) => await StartInternetFromUiAsync(), accent: true);
         var usbBtn = MakeButton("Use Local USB", (_, _) =>
         {
+            _internetRelay.StopTunnelOnly();
+            _client.LocalSocketUrlOverride = null;
+            _config.AutoInternetTunnel = false;
+            _config.Save(_configPath);
             _relayBox!.Text = "ws://localhost:8080/ws";
             ApplyRelay();
         });
+        usbBtn.Margin = new Thickness(8, 0, 0, 0);
         var startUsbBtn = MakeButton("Start USB Relay", (_, _) => LaunchLocalUsbRelay());
         startUsbBtn.Margin = new Thickness(8, 0, 0, 0);
-        var renderBtn = MakeButton("Deploy Relay (Render)", (_, _) =>
-        {
-            try { Process.Start(new ProcessStartInfo("https://render.com/deploy?repo=https://github.com/karthik-xd/backdoor-") { UseShellExecute = true }); } catch { }
-        });
-        renderBtn.Margin = new Thickness(8, 0, 0, 0);
+        modeRow.Children.Add(_internetBtn);
         modeRow.Children.Add(usbBtn);
         modeRow.Children.Add(startUsbBtn);
-        modeRow.Children.Add(renderBtn);
         root.Children.Add(modeRow);
 
         var relayRow = new Grid { Margin = new Thickness(0, 0, 0, 12) };
@@ -298,6 +366,39 @@ internal sealed class ControlWindow : Window
         };
     }
 
+    public void SetTransientStatus(string message)
+    {
+        _statusText.Text = message;
+        _statusText.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(255, 213, 79));
+    }
+
+    public void OnInternetTunnelStarted(string wssUrl, bool openQr)
+    {
+        _relayBox.Text = wssUrl;
+        RefreshUi();
+        if (openQr) ShowPairQr();
+    }
+
+    private async Task StartInternetFromUiAsync()
+    {
+        _internetBtn.IsEnabled = false;
+        _internetBtn.Content = "Starting...";
+        try
+        {
+            await _onActivateInternet();
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show($"Could not start internet tunnel:\n{ex.Message}", "Backdoor");
+            RefreshUi();
+        }
+        finally
+        {
+            _internetBtn.IsEnabled = true;
+            _internetBtn.Content = "Use Internet (Free)";
+        }
+    }
+
     public void HideQrAfterPair()
     {
         _client.StopDynamicPairing();
@@ -373,6 +474,10 @@ internal sealed class ControlWindow : Window
         _relayBox.Text = normalized;
         if (!string.Equals(_config.RelayUrl, normalized, StringComparison.Ordinal))
         {
+            if (!normalized.Contains(".trycloudflare.com", StringComparison.OrdinalIgnoreCase))
+            {
+                _client.LocalSocketUrlOverride = null;
+            }
             _config.RelayUrl = normalized;
             _config.Save(_configPath);
             _onRestartAgent();
