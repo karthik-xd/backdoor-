@@ -24,8 +24,17 @@ public static class TrayGuiHost
                 ShutdownMode = ShutdownMode.OnExplicitShutdown
             };
 
+            using var embeddedServer = new EmbeddedRelayServer(8080);
+            embeddedServer.Start();
             using var internetRelay = new InternetRelayService();
             var client = new RelayClient(config, configPath);
+            if (!config.AutoInternetTunnel &&
+                embeddedServer.IsListening &&
+                config.RelayUrl.StartsWith("ws://", StringComparison.OrdinalIgnoreCase) &&
+                config.RelayUrl.Contains(":8080/ws", StringComparison.OrdinalIgnoreCase))
+            {
+                client.LocalSocketUrlOverride = "ws://127.0.0.1:8080/ws";
+            }
             var agentCts = new CancellationTokenSource();
             var agentTask = config.AutoInternetTunnel
                 ? Task.CompletedTask
@@ -75,6 +84,7 @@ public static class TrayGuiHost
                             config,
                             configPath,
                             client,
+                            embeddedServer,
                             internetRelay,
                             isStartupEnabled,
                             setStartupEnabled,
@@ -84,6 +94,7 @@ public static class TrayGuiHost
                             {
                                 agentCts.Cancel();
                                 internetRelay.Dispose();
+                                embeddedServer.Dispose();
                                 app.Shutdown();
                             });
                     }
@@ -168,6 +179,7 @@ public static class TrayGuiHost
             signalCts.Cancel();
             agentCts.Cancel();
             internetRelay.Dispose();
+            embeddedServer.Dispose();
             trayIcon.Visible = false;
             try { agentTask.Wait(1000); } catch { }
         });
@@ -183,6 +195,7 @@ internal sealed class ControlWindow : Window
     private readonly AgentConfig _config;
     private readonly string _configPath;
     private readonly RelayClient _client;
+    private readonly EmbeddedRelayServer _embeddedServer;
     private readonly InternetRelayService _internetRelay;
     private readonly Func<bool> _isStartupEnabled;
     private readonly Action<bool> _setStartupEnabled;
@@ -191,6 +204,7 @@ internal sealed class ControlWindow : Window
     private readonly Action _onExitApp;
 
     private readonly TextBlock _statusText;
+    private readonly TextBlock _ramText;
     private readonly System.Windows.Controls.TextBox _relayBox;
     private readonly System.Windows.Controls.Button _internetBtn;
     private readonly System.Windows.Controls.Image _qrImage;
@@ -198,12 +212,14 @@ internal sealed class ControlWindow : Window
     private readonly StackPanel _qrPanel;
     private readonly StackPanel _phonesList;
     private readonly System.Windows.Controls.CheckBox _startupCheck;
+    private readonly System.Windows.Threading.DispatcherTimer _ramTimer;
     private bool _exiting;
 
     public ControlWindow(
         AgentConfig config,
         string configPath,
         RelayClient client,
+        EmbeddedRelayServer embeddedServer,
         InternetRelayService internetRelay,
         Func<bool> isStartupEnabled,
         Action<bool> setStartupEnabled,
@@ -214,6 +230,7 @@ internal sealed class ControlWindow : Window
         _config = config;
         _configPath = configPath;
         _client = client;
+        _embeddedServer = embeddedServer;
         _internetRelay = internetRelay;
         _isStartupEnabled = isStartupEnabled;
         _setStartupEnabled = setStartupEnabled;
@@ -246,27 +263,39 @@ internal sealed class ControlWindow : Window
         {
             Text = client.StatusSummary,
             TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 4, 0, 12),
+            Margin = new Thickness(0, 4, 0, 2),
             Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(100, 181, 246))
         };
         root.Children.Add(_statusText);
 
+        _ramText = new TextBlock
+        {
+            Text = FormatServerRamStatus(),
+            Margin = new Thickness(0, 0, 0, 12),
+            FontSize = 12,
+            Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(160, 174, 192))
+        };
+        root.Children.Add(_ramText);
+
         // Relay Mode
-        root.Children.Add(MakeSectionTitle("Relay Mode (Internet or USB)"));
+        root.Children.Add(MakeSectionTitle("PC Server Mode (Host on this PC, <= 500 MB RAM)"));
         var modeRow = new WrapPanel { Margin = new Thickness(0, 4, 0, 6) };
-        _internetBtn = MakeButton("Use Internet (Free)", async (_, _) => await StartInternetFromUiAsync(), accent: true);
+        var lanBtn = MakeButton("Use PC Server (LAN)", (_, _) => ActivateLanServerMode(), accent: true);
+        _internetBtn = MakeButton("Use Internet (Free)", async (_, _) => await StartInternetFromUiAsync());
+        _internetBtn.Margin = new Thickness(8, 0, 0, 0);
         var usbBtn = MakeButton("Use Local USB", (_, _) =>
         {
             _internetRelay.StopTunnelOnly();
-            _client.LocalSocketUrlOverride = null;
+            _client.LocalSocketUrlOverride = _embeddedServer.IsListening ? "ws://127.0.0.1:8080/ws" : null;
             _config.AutoInternetTunnel = false;
             _config.Save(_configPath);
             _relayBox!.Text = "ws://localhost:8080/ws";
             ApplyRelay();
         });
         usbBtn.Margin = new Thickness(8, 0, 0, 0);
-        var startUsbBtn = MakeButton("Start USB Relay", (_, _) => LaunchLocalUsbRelay());
-        startUsbBtn.Margin = new Thickness(8, 0, 0, 0);
+        var startUsbBtn = MakeButton("ADB Forward", (_, _) => LaunchLocalUsbRelay());
+        startUsbBtn.Margin = new Thickness(8, 6, 0, 0);
+        modeRow.Children.Add(lanBtn);
         modeRow.Children.Add(_internetBtn);
         modeRow.Children.Add(usbBtn);
         modeRow.Children.Add(startUsbBtn);
@@ -356,6 +385,9 @@ internal sealed class ControlWindow : Window
         root.Children.Add(footer);
 
         _client.StateChanged += () => Dispatcher.BeginInvoke(RefreshUi);
+        _ramTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+        _ramTimer.Tick += (_, _) => _ramText.Text = FormatServerRamStatus();
+        _ramTimer.Start();
         Closing += (_, e) =>
         {
             if (!_exiting)
@@ -363,7 +395,35 @@ internal sealed class ControlWindow : Window
                 e.Cancel = true;
                 Hide();
             }
+            else
+            {
+                _ramTimer.Stop();
+            }
         };
+    }
+
+    private string FormatServerRamStatus()
+    {
+        var serverState = _embeddedServer.IsListening ? $"Port {_embeddedServer.Port} Live" : "External Port 8080";
+        return $"PC Server: {serverState}   |   RAM: {EmbeddedRelayServer.GetCurrentRamMb()} MB / {EmbeddedRelayServer.MaxMemoryMb} MB max";
+    }
+
+    private void ActivateLanServerMode()
+    {
+        _internetRelay.StopTunnelOnly();
+        _config.AutoInternetTunnel = false;
+        var lanIp = EmbeddedRelayServer.GetPreferredLanIpv4() ?? "127.0.0.1";
+        var lanUrl = $"ws://{lanIp}:8080/ws";
+        _client.LocalSocketUrlOverride = _embeddedServer.IsListening ? "ws://127.0.0.1:8080/ws" : null;
+        _relayBox.Text = lanUrl;
+        _config.RelayUrl = lanUrl;
+        _config.Save(_configPath);
+        _onRestartAgent();
+        RefreshUi();
+        if (_config.PairedPhones.Count == 0)
+        {
+            ShowPairQr();
+        }
     }
 
     public void SetTransientStatus(string message)
@@ -407,6 +467,7 @@ internal sealed class ControlWindow : Window
 
     public void RefreshUi()
     {
+        _ramText.Text = FormatServerRamStatus();
         _statusText.Text = _client.StatusSummary;
         _statusText.Foreground = _client.ActivePhoneName is not null
             ? new SolidColorBrush(System.Windows.Media.Color.FromRgb(102, 187, 106))
@@ -474,9 +535,18 @@ internal sealed class ControlWindow : Window
         _relayBox.Text = normalized;
         if (!string.Equals(_config.RelayUrl, normalized, StringComparison.Ordinal))
         {
-            if (!normalized.Contains(".trycloudflare.com", StringComparison.OrdinalIgnoreCase))
+            var isLocalEmbedded = _embeddedServer.IsListening &&
+                                  normalized.StartsWith("ws://", StringComparison.OrdinalIgnoreCase) &&
+                                  normalized.Contains(":8080/ws", StringComparison.OrdinalIgnoreCase);
+            var isTunnel = normalized.Contains(".trycloudflare.com", StringComparison.OrdinalIgnoreCase) ||
+                           normalized.Contains("pinggy", StringComparison.OrdinalIgnoreCase);
+            if (!isLocalEmbedded && !isTunnel)
             {
                 _client.LocalSocketUrlOverride = null;
+            }
+            else if (_embeddedServer.IsListening)
+            {
+                _client.LocalSocketUrlOverride = "ws://127.0.0.1:8080/ws";
             }
             _config.RelayUrl = normalized;
             _config.Save(_configPath);

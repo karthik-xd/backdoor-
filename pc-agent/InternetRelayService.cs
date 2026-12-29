@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -13,6 +14,7 @@ namespace PcAgent;
 public sealed class InternetRelayService : IDisposable
 {
     private static readonly Regex TunnelUrlRegex = new(@"https://[a-z0-9-]+\.trycloudflare\.com", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex PinggyUrlRegex = new(@"https://[a-z0-9-]+\.(run\.pinggy-free\.link|free\.pinggy\.net)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(10) };
 
     private Process? _relayProcess;
@@ -26,66 +28,23 @@ public sealed class InternetRelayService : IDisposable
         await _lock.WaitAsync(ct);
         try
         {
-            onProgress?.Invoke("Starting local relay...");
+            onProgress?.Invoke("Ensuring local PC server...");
             await EnsureLocalRelayRunningAsync(ct);
-
-            onProgress?.Invoke("Checking cloudflared...");
-            var cfExe = await EnsureCloudflaredAsync(onProgress, ct);
-
             StopTunnelOnly();
 
-            onProgress?.Invoke("Opening Cloudflare tunnel...");
-            var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var psi = new ProcessStartInfo(cfExe, "tunnel --protocol http2 --url http://localhost:8080 --no-autoupdate")
+            string wssUrl;
+            onProgress?.Invoke("Checking Cloudflare port 7844...");
+            if (await IsTcpPortOpenAsync("198.41.192.67", 7844, 2000, ct))
             {
-                RedirectStandardError = true,
-                RedirectStandardOutput = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-
-            var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
-            var recentLogs = new StringBuilder();
-
-            void HandleLine(string? line)
+                wssUrl = await StartCloudflareQuickTunnelAsync(onProgress, ct);
+            }
+            else
             {
-                if (string.IsNullOrWhiteSpace(line)) return;
-                lock (recentLogs)
-                {
-                    if (recentLogs.Length < 4000) recentLogs.AppendLine(line);
-                }
-                var m = TunnelUrlRegex.Match(line);
-                if (m.Success)
-                {
-                    tcs.TrySetResult(m.Value);
-                }
+                Console.WriteLine("[internet] Port 7844 blocked on this network; using SSH port 443 tunnel.");
+                wssUrl = await StartPinggyPort443TunnelAsync(onProgress, ct);
             }
 
-            proc.OutputDataReceived += (_, e) => HandleLine(e.Data);
-            proc.ErrorDataReceived += (_, e) => HandleLine(e.Data);
-            proc.Exited += (_, _) => tcs.TrySetException(new InvalidOperationException($"cloudflared exited ({proc.ExitCode}): {recentLogs}"));
-
-            if (!proc.Start())
-                throw new InvalidOperationException("Failed to start cloudflared.");
-
-            _tunnelProcess = proc;
-            proc.BeginOutputReadLine();
-            proc.BeginErrorReadLine();
-
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
-            await using var reg = timeoutCts.Token.Register(() =>
-                tcs.TrySetException(new TimeoutException("Timed out waiting for Cloudflare tunnel URL.")));
-
-            var httpsUrl = await tcs.Task;
-            Console.WriteLine($"[internet] Cloudflare tunnel URL: {httpsUrl}");
-
-            onProgress?.Invoke("Waiting for tunnel DNS...");
-            await WaitForPublicHealthAsync(httpsUrl, ct);
-
-            var wssUrl = "wss://" + httpsUrl["https://".Length..] + "/ws";
             ActiveTunnelWssUrl = wssUrl;
-
             await PublishRelayDiscoveryAsync(config, wssUrl, ct);
             return wssUrl;
         }
@@ -93,6 +52,142 @@ public sealed class InternetRelayService : IDisposable
         {
             _lock.Release();
         }
+    }
+
+    private async Task<string> StartCloudflareQuickTunnelAsync(Action<string>? onProgress, CancellationToken ct)
+    {
+        onProgress?.Invoke("Checking cloudflared...");
+        var cfExe = await EnsureCloudflaredAsync(onProgress, ct);
+
+        onProgress?.Invoke("Opening Cloudflare tunnel...");
+        var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var psi = new ProcessStartInfo(cfExe, "tunnel --protocol http2 --url http://127.0.0.1:8080 --no-autoupdate")
+        {
+            RedirectStandardError = true,
+            RedirectStandardOutput = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+
+        var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+        var recentLogs = new StringBuilder();
+
+        void HandleLine(string? line)
+        {
+            if (string.IsNullOrWhiteSpace(line)) return;
+            lock (recentLogs)
+            {
+                if (recentLogs.Length < 4000) recentLogs.AppendLine(line);
+            }
+            var m = TunnelUrlRegex.Match(line);
+            if (m.Success) tcs.TrySetResult(m.Value);
+        }
+
+        proc.OutputDataReceived += (_, e) => HandleLine(e.Data);
+        proc.ErrorDataReceived += (_, e) => HandleLine(e.Data);
+        proc.Exited += (_, _) => tcs.TrySetException(new InvalidOperationException($"cloudflared exited ({proc.ExitCode}): {recentLogs}"));
+
+        if (!proc.Start()) throw new InvalidOperationException("Failed to start cloudflared.");
+        _tunnelProcess = proc;
+        proc.BeginOutputReadLine();
+        proc.BeginErrorReadLine();
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
+        await using var reg = timeoutCts.Token.Register(() =>
+            tcs.TrySetException(new TimeoutException("Timed out waiting for Cloudflare tunnel URL.")));
+
+        var httpsUrl = await tcs.Task;
+        Console.WriteLine($"[internet] Cloudflare tunnel URL: {httpsUrl}");
+
+        onProgress?.Invoke("Waiting for tunnel DNS...");
+        await WaitForPublicHealthAsync(httpsUrl, ct);
+        return "wss://" + httpsUrl["https://".Length..] + "/ws";
+    }
+
+    private async Task<string> StartPinggyPort443TunnelAsync(Action<string>? onProgress, CancellationToken ct)
+    {
+        onProgress?.Invoke("Opening port-443 SSH tunnel...");
+        var keyPath = await EnsureSshKeyAsync(ct);
+
+        var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var psi = new ProcessStartInfo(
+            "ssh.exe",
+            $"-p 443 -T -i \"{keyPath}\" -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o BatchMode=yes -o ServerAliveInterval=30 -R0:127.0.0.1:8080 a.pinggy.io")
+        {
+            RedirectStandardError = true,
+            RedirectStandardOutput = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+
+        var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+        var recentLogs = new StringBuilder();
+
+        void HandleLine(string? line)
+        {
+            if (string.IsNullOrWhiteSpace(line)) return;
+            lock (recentLogs)
+            {
+                if (recentLogs.Length < 4000) recentLogs.AppendLine(line);
+            }
+            var m = PinggyUrlRegex.Match(line);
+            if (m.Success) tcs.TrySetResult(m.Value);
+        }
+
+        proc.OutputDataReceived += (_, e) => HandleLine(e.Data);
+        proc.ErrorDataReceived += (_, e) => HandleLine(e.Data);
+        proc.Exited += (_, _) => tcs.TrySetException(new InvalidOperationException($"SSH tunnel exited ({proc.ExitCode}): {recentLogs}"));
+
+        if (!proc.Start()) throw new InvalidOperationException("Failed to start ssh.exe port-443 tunnel.");
+        _tunnelProcess = proc;
+        proc.BeginOutputReadLine();
+        proc.BeginErrorReadLine();
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(25));
+        await using var reg = timeoutCts.Token.Register(() =>
+            tcs.TrySetException(new TimeoutException("Timed out waiting for port-443 tunnel URL.")));
+
+        var httpsUrl = await tcs.Task;
+        Console.WriteLine($"[internet] Port-443 tunnel URL: {httpsUrl}");
+        return "wss://" + httpsUrl["https://".Length..] + "/ws";
+    }
+
+    private static async Task<bool> IsTcpPortOpenAsync(string host, int port, int timeoutMs, CancellationToken ct)
+    {
+        try
+        {
+            using var tcp = new TcpClient();
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(timeoutMs);
+            await tcp.ConnectAsync(host, port, cts.Token);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static async Task<string> EnsureSshKeyAsync(CancellationToken ct)
+    {
+        var dir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "PcRemoteControl");
+        Directory.CreateDirectory(dir);
+        var keyPath = Path.Combine(dir, "tunnel_key");
+        if (File.Exists(keyPath)) return keyPath;
+
+        var psi = new ProcessStartInfo("ssh-keygen.exe", $"-t ed25519 -N \"\" -f \"{keyPath}\" -q")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to run ssh-keygen.exe.");
+        await proc.WaitForExitAsync(ct);
+        if (!File.Exists(keyPath)) throw new InvalidOperationException("Could not create SSH tunnel key.");
+        return keyPath;
     }
 
     public async Task PublishRelayDiscoveryAsync(AgentConfig config, string relayUrl, CancellationToken ct)
