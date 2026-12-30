@@ -220,6 +220,7 @@ class RemoteRepository private constructor(private val context: Context) {
     private var shouldStayConnected = false
     private var reconnectAttempt = 0
     private var reconnectJob: Job? = null
+    private var waitingDiscoveryJob: Job? = null
 
     init {
         if (prefs.getBoolean("auto_connect", false)) {
@@ -255,6 +256,7 @@ class RemoteRepository private constructor(private val context: Context) {
 
     fun connect(pc: PairedPc) {
         reconnectJob?.cancel()
+        waitingDiscoveryJob?.cancel()
         closeSocketOnly()
         pendingPairTarget = null
         activePc = pc
@@ -276,6 +278,7 @@ class RemoteRepository private constructor(private val context: Context) {
     fun disconnect() {
         shouldStayConnected = false
         reconnectJob?.cancel()
+        waitingDiscoveryJob?.cancel()
         prefs.edit().putBoolean("auto_connect", false).apply()
         RemoteConnectionService.stop(context)
         closeSocketOnly()
@@ -346,9 +349,12 @@ class RemoteRepository private constructor(private val context: Context) {
                 resp.body?.string()
             } ?: return@withContext null
 
-            val lines = bodyText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList().asReversed()
-            for (line in lines) {
-                val outer = JSONObject(line)
+            var bestTs = -1L
+            var bestUrl: String? = null
+            for (line in bodyText.lineSequence()) {
+                val trimmed = line.trim()
+                if (trimmed.isEmpty()) continue
+                val outer = JSONObject(trimmed)
                 val encMsg = outer.optString("message")
                 if (encMsg.isBlank()) continue
                 val plainBytes = CryptoManager.decryptAesGcmBase64(key, encMsg) ?: continue
@@ -359,11 +365,12 @@ class RemoteRepository private constructor(private val context: Context) {
                 val sig = inner.optString("sig")
                 if (devId != pc.deviceId || !url.startsWith("wss://")) continue
                 val sigData = "$devId|$url|$ts".toByteArray(Charsets.UTF_8)
-                if (CryptoManager.verifyBase64(pc.pcIdentityPub, sigData, sig)) {
-                    return@withContext url
+                if (CryptoManager.verifyBase64(pc.pcIdentityPub, sigData, sig) && ts >= bestTs) {
+                    bestTs = ts
+                    bestUrl = url
                 }
             }
-            null
+            bestUrl
         } catch (_: Exception) {
             null
         }
@@ -376,8 +383,33 @@ class RemoteRepository private constructor(private val context: Context) {
         if (activePc?.deviceId == deviceId) disconnect()
     }
 
+    private fun startWaitingDiscoveryLoop(pc: PairedPc) {
+        if (!shouldStayConnected || pendingPairTarget != null || waitingDiscoveryJob?.isActive == true) return
+        waitingDiscoveryJob = scope.launch {
+            while (shouldStayConnected && sessionKey == null && pendingPairTarget == null) {
+                delay(10_000L)
+                if (!shouldStayConnected || sessionKey != null) break
+                val current = activePc ?: pc
+                val discovered = discoverUpdatedRelayUrl(current)
+                if (discovered != null && discovered != current.relayUrl) {
+                    val updated = current.copy(relayUrl = discovered)
+                    val newList = _pairedPcs.value.map { if (it.deviceId == updated.deviceId) updated else it }
+                    _pairedPcs.value = newList
+                    savePairedPcs(newList)
+                    connect(updated)
+                    break
+                }
+            }
+        }
+    }
+
     private fun openSocket(relayUrl: String, deviceId: String, onRegistered: (WebSocket) -> Unit) {
-        val req = Request.Builder().url(relayUrl).build()
+        val req = try {
+            Request.Builder().url(relayUrl).build()
+        } catch (e: Exception) {
+            if (shouldStayConnected) scheduleReconnect() else _status.value = ConnectionStatus.Error(e.message ?: "Invalid URL")
+            return
+        }
         socket = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 val reg = JSONObject().apply {
@@ -403,7 +435,9 @@ class RemoteRepository private constructor(private val context: Context) {
                             val pcName = activePc?.deviceName ?: "PC"
                             _status.value = ConnectionStatus.Connecting("Waiting for $pcName...")
                             RemoteConnectionService.startOrUpdate(context, "Waiting for $pcName...")
+                            activePc?.let { startWaitingDiscoveryLoop(it) }
                         } else if (sessionKey == null && pendingPairTarget == null) {
+                            waitingDiscoveryJob?.cancel()
                             activePc?.let { sendAuthHello(webSocket, it) }
                         }
                     }
@@ -516,6 +550,7 @@ class RemoteRepository private constructor(private val context: Context) {
                 val sNonce = Base64.decode(sNonceB64, Base64.NO_WRAP)
                 sessionKey = CryptoManager.deriveSessionKey(ecdh.private, pcEphPub, cNonce, sNonce)
                 reconnectAttempt = 0
+                waitingDiscoveryJob?.cancel()
                 val pcName = obj.optString("deviceName", pc.deviceName)
                 _status.value = ConnectionStatus.Connected(
                     pcName,
@@ -524,7 +559,12 @@ class RemoteRepository private constructor(private val context: Context) {
                 RemoteConnectionService.startOrUpdate(context, "Connected to $pcName")
             }
             "auth.error" -> {
-                _status.value = ConnectionStatus.Error(obj.optString("reason", "Authentication failed"))
+                if (shouldStayConnected) {
+                    closeSocketOnly()
+                    scheduleReconnect()
+                } else {
+                    _status.value = ConnectionStatus.Error(obj.optString("reason", "Authentication failed"))
+                }
             }
         }
     }
@@ -649,7 +689,10 @@ class RemoteRepository private constructor(private val context: Context) {
                 _terminalLog.value = (_terminalLog.value + TerminalEntry(cmd, combined, code != 0, cwd)).takeLast(40)
             }
             "session.disconnect" -> {
-                disconnect()
+                closeSocketOnly()
+                if (shouldStayConnected) {
+                    scheduleReconnect()
+                }
             }
             "file.roots_res" -> {
                 val dArr = obj.optJSONArray("drives") ?: JSONArray()

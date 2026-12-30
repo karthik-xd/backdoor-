@@ -165,12 +165,30 @@ public static class TrayGuiHost
 
             _ = Task.Run(async () =>
             {
+                var lastPublishUtc = DateTime.UtcNow;
                 while (!signalCts.IsCancellationRequested)
                 {
-                    await Task.Delay(TimeSpan.FromHours(4), signalCts.Token);
-                    if (config.AutoInternetTunnel && config.RelayUrl.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
+                    await Task.Delay(TimeSpan.FromSeconds(20), signalCts.Token);
+                    if (!config.AutoInternetTunnel) continue;
+
+                    if (!internetRelay.IsTunnelAlive)
+                    {
+                        try
+                        {
+                            Console.WriteLine("[internet] Tunnel exited; self-healing...");
+                            await ActivateInternetTunnelAsync(showQrIfUnpaired: false);
+                            lastPublishUtc = DateTime.UtcNow;
+                        }
+                        catch (Exception ex)
+                        {
+                            Console.WriteLine($"[internet] Self-heal retry error: {ex.Message}");
+                        }
+                    }
+                    else if ((DateTime.UtcNow - lastPublishUtc) >= TimeSpan.FromHours(4) &&
+                             config.RelayUrl.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
                     {
                         await internetRelay.PublishRelayDiscoveryAsync(config, config.RelayUrl, signalCts.Token);
+                        lastPublishUtc = DateTime.UtcNow;
                     }
                 }
             }, signalCts.Token);

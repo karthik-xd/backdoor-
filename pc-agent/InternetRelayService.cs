@@ -22,6 +22,7 @@ public sealed class InternetRelayService : IDisposable
     private readonly SemaphoreSlim _lock = new(1, 1);
 
     public string? ActiveTunnelWssUrl { get; private set; }
+    public bool IsTunnelAlive => _tunnelProcess is { HasExited: false };
 
     public async Task<string> StartInternetTunnelAsync(AgentConfig config, Action<string>? onProgress, CancellationToken ct)
     {
