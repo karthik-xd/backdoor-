@@ -36,7 +36,8 @@ public sealed class InternetRelayService : IDisposable
             onProgress?.Invoke("Checking Cloudflare port 7844...");
             if (await IsTcpPortOpenAsync("198.41.192.67", 7844, 2000, ct))
             {
-                wssUrl = await StartCloudflareQuickTunnelAsync(onProgress, ct);
+                var cfUrl = await TryStartVerifiedCloudflareAsync(onProgress, ct);
+                wssUrl = cfUrl ?? await StartPinggyPort443TunnelAsync(onProgress, ct);
             }
             else
             {
@@ -54,7 +55,19 @@ public sealed class InternetRelayService : IDisposable
         }
     }
 
-    private async Task<string> StartCloudflareQuickTunnelAsync(Action<string>? onProgress, CancellationToken ct)
+    private async Task<string?> TryStartVerifiedCloudflareAsync(Action<string>? onProgress, CancellationToken ct)
+    {
+        for (var attempt = 1; attempt <= 2; attempt++)
+        {
+            var (httpsUrl, ready) = await StartCloudflareQuickTunnelAsync(onProgress, ct);
+            if (ready) return "wss://" + httpsUrl["https://".Length..] + "/ws";
+            Console.WriteLine($"[internet] Cloudflare attempt {attempt} DNS failed ({httpsUrl}); stopping dead tunnel.");
+            StopTunnelOnly();
+        }
+        return null;
+    }
+
+    private async Task<(string HttpsUrl, bool Ready)> StartCloudflareQuickTunnelAsync(Action<string>? onProgress, CancellationToken ct)
     {
         onProgress?.Invoke("Checking cloudflared...");
         var cfExe = await EnsureCloudflaredAsync(onProgress, ct);
@@ -101,8 +114,8 @@ public sealed class InternetRelayService : IDisposable
         Console.WriteLine($"[internet] Cloudflare tunnel URL: {httpsUrl}");
 
         onProgress?.Invoke("Waiting for tunnel DNS...");
-        await WaitForPublicHealthAsync(httpsUrl, ct);
-        return "wss://" + httpsUrl["https://".Length..] + "/ws";
+        var ready = await WaitForPublicHealthAsync(httpsUrl, ct);
+        return (httpsUrl, ready);
     }
 
     private async Task<string> StartPinggyPort443TunnelAsync(Action<string>? onProgress, CancellationToken ct)
@@ -240,10 +253,35 @@ public sealed class InternetRelayService : IDisposable
         }
     }
 
-    private static async Task WaitForPublicHealthAsync(string httpsBaseUrl, CancellationToken ct)
+    private static async Task<bool> WaitForPublicHealthAsync(string httpsBaseUrl, CancellationToken ct)
     {
-        await Task.Delay(3500, ct);
-        for (var i = 0; i < 10; i++)
+        var host = new Uri(httpsBaseUrl).Host;
+        await Task.Delay(5000, ct);
+
+        var dnsReady = false;
+        for (var i = 0; i < 12; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                using var dnsResp = await Http.GetAsync($"https://dns.google/resolve?name={Uri.EscapeDataString(host)}&type=A", ct);
+                if (dnsResp.IsSuccessStatusCode)
+                {
+                    var body = await dnsResp.Content.ReadAsStringAsync(ct);
+                    if (body.Contains("\"Status\":0", StringComparison.Ordinal) && body.Contains("\"Answer\":", StringComparison.Ordinal))
+                    {
+                        dnsReady = true;
+                        break;
+                    }
+                }
+            }
+            catch { }
+            await Task.Delay(2000, ct);
+        }
+
+        if (!dnsReady) return false;
+
+        for (var i = 0; i < 5; i++)
         {
             ct.ThrowIfCancellationRequested();
             try
@@ -252,13 +290,13 @@ public sealed class InternetRelayService : IDisposable
                 if (resp.IsSuccessStatusCode)
                 {
                     Console.WriteLine($"[internet] Tunnel health OK ({httpsBaseUrl})");
-                    return;
+                    return true;
                 }
             }
             catch { }
             await Task.Delay(1000, ct);
         }
-        Console.WriteLine($"[internet] Tunnel health pending DNS ({httpsBaseUrl}); continuing.");
+        return true;
     }
 
     private async Task EnsureLocalRelayRunningAsync(CancellationToken ct)
