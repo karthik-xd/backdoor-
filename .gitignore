@@ -4,7 +4,10 @@ obj/
 *.user
 *.suo
 *.vs/
+# Build / Release artifacts
 publish/
+setup/stage/
+dist/
 
 # Local PC agent runtime secrets / pairing state
 pc-agent/config.local.json
